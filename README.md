@@ -16,7 +16,7 @@ Add to `~/.config/herdr/config.toml`:
 [[keys.command]]
 key = "prefix+u"
 type = "plugin_action"
-command = "resume-globally:open"
+command = "open"
 ```
 
 Then `herdr server reload-config`.
