@@ -15,4 +15,4 @@ command = ["sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/bin/resume-globally\""]
 [[actions]]
 id = "open"
 title = "Resume a session"
-command = ["herdr", "plugin", "pane", "open", "--plugin", "resume-globally", "--entrypoint", "resume", "--placement", "overlay"]
+command = ["herdr", "plugin", "pane", "open", "--plugin", "resume-globally", "--entrypoint", "resume", "--placement", "popup"]
