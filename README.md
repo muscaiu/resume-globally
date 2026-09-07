@@ -2,6 +2,8 @@
 
 A [herdr](https://herdr.dev) plugin that lists and resumes recent sessions across Claude Code, Cursor, and OpenCode — reading each harness's existing on-disk session data directly, with no hooks, logging, or plugins required on their end.
 
+![Preview](docs/preview.png)
+
 ## Install
 
 ```
