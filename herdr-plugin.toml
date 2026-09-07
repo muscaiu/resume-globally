@@ -1,0 +1,18 @@
+id = "resume-globally"
+name = "Resume Globally"
+version = "0.1.0"
+min_herdr_version = "0.8.0"
+platforms = ["macos"]
+
+[[panes]]
+id = "resume"
+title = "Resume"
+placement = "popup"
+width = "80%"
+height = "80%"
+command = ["sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/bin/resume-globally\""]
+
+[[actions]]
+id = "open"
+title = "Resume a session"
+command = ["herdr", "plugin", "pane", "open", "--plugin", "resume-globally", "--entrypoint", "resume", "--placement", "overlay"]

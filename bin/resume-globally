@@ -1,0 +1,486 @@
+#!/usr/bin/env bash
+# List and resume recent sessions across Claude Code, Cursor, and OpenCode,
+# reading each harness's own on-disk session data directly (no hooks/plugins).
+set -uo pipefail
+
+if [ -z "${BASH_VERSINFO:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+  echo "resume-globally needs bash >= 4 (this shell is ${BASH_VERSION:-unknown})." >&2
+  echo "macOS ships bash 3.2 by default; install a newer one, e.g.: brew install bash" >&2
+  exit 1
+fi
+
+mode=interactive
+select_idx=""
+filter=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --list) mode=list; shift ;;
+    --select) select_idx="${2:-}"; mode=select; shift 2 ;;
+    *) filter="$1"; shift ;;
+  esac
+done
+limit=44
+flags_file="$HOME/.resume-globally-flags.json"
+
+save_flag() { # $1=session_id $2=0/1 -- persists an explicit manual override
+  local sid="$1" bool current
+  bool=$([ "$2" = "1" ] && echo true || echo false)
+  current="{}"
+  [ -f "$flags_file" ] && current="$(cat "$flags_file" 2>/dev/null)"
+  [ -n "$current" ] || current="{}"
+  printf '%s' "$current" | jq --arg k "$sid" --argjson v "$bool" '. + {($k): $v}' \
+    >"$flags_file.tmp" 2>/dev/null && mv "$flags_file.tmp" "$flags_file"
+}
+
+debug_log="$HOME/.resume-globally-debug.log"
+{
+  echo "=== $(date) mode=$mode filter='$filter' ==="
+  echo "HERDR_PANE_ID=${HERDR_PANE_ID:-<unset>} HERDR_TAB_ID=${HERDR_TAB_ID:-<unset>} HERDR_WORKSPACE_ID=${HERDR_WORKSPACE_ID:-<unset>}"
+} >>"$debug_log" 2>&1
+
+pause_and_exit() { # $1=exit code
+  if [ "$mode" = "interactive" ]; then
+    printf '\nPress any key to close...'
+    read -rsn1 _ 2>/dev/null
+  fi
+  exit "$1"
+}
+
+tmp="$(mktemp "${TMPDIR:-/tmp}/resume-globally.XXXXXX")"
+tmp_claude="$(mktemp "${TMPDIR:-/tmp}/resume-globally-claude.XXXXXX")"
+tmp_opencode="$(mktemp "${TMPDIR:-/tmp}/resume-globally-opencode.XXXXXX")"
+tmp_cursor="$(mktemp "${TMPDIR:-/tmp}/resume-globally-cursor.XXXXXX")"
+trap 'rm -f "$tmp" "$tmp_claude" "$tmp_opencode" "$tmp_cursor"' EXIT
+
+if [ "$mode" != "select" ]; then
+  printf 'Loading sessions...'
+fi
+
+# The three sources below are independent, so gather them in parallel — each
+# writes to its own temp file to avoid interleaved/corrupted lines from
+# concurrent appends to one file, then they're concatenated once all are done.
+
+# --- Claude Code: ~/.claude/projects/<cwd-with-dashes>/<session_id>.jsonl ---
+# Only the most recent files. Claude Code stores its own AI-generated session
+# title as a "type":"ai-title" entry (re-emitted as the conversation evolves —
+# same text shown in the pane's tab title), so prefer the latest one of those
+# over guessing from the raw first prompt; only fall back to the first ~30
+# lines' first real user message if a session is too new to have one yet.
+(
+  while IFS= read -r f; do
+    [ -f "$f" ] || continue
+    session_id="$(basename "$f" .jsonl)"
+    dirname_enc="$(basename "$(dirname "$f")")"
+    cwd="$(printf '%s' "$dirname_enc" | sed -e 's/^-/\//' -e 's/-/\//g')"
+    ts="$(stat -f %m "$f" 2>/dev/null || echo 0)"
+
+    title="$(grep -F '"type":"ai-title"' "$f" 2>/dev/null | tail -1 | jq -r '.aiTitle // empty' 2>/dev/null)"
+    if [ -z "$title" ]; then
+      title="$(head -n 30 "$f" | jq -s -r '
+          # Slash commands (e.g. /orchestrator) expand into the transcript wrapped in
+          # <command-message>/<command-name>/<local-command-caveat> tags instead of
+          # plain text; pull the actual command out of those, and skip past
+          # caveat-only messages to find the first message with real content.
+          def clean:
+            if test("<command-name>")
+            then "Ran " + (capture("<command-name>\\s*(?<cmd>[^<]*)</command-name>").cmd)
+            else (
+              gsub("<local-command-caveat>.*?</local-command-caveat>"; ""; "s")
+              | gsub("<[^>]*>";" ")
+              | gsub("[\\s\n\t]+";" ")
+              | gsub("^ +| +$";"")
+            ) end;
+          (map(select(.type=="user")) | map(
+            .message.content as $c
+            | (if ($c|type)=="array" then ([$c[] | select(.type=="text") | .text] | join(" ")) else ($c // "") end)
+          ) | map(clean) | map(select(length > 0)) | .[0]) // empty
+        ' 2>/dev/null)"
+    fi
+    model="$(grep -m1 -F '"type":"assistant"' "$f" 2>/dev/null | jq -r '.message.model // empty' 2>/dev/null)"
+
+    jq -nc --argjson ts "$ts" --arg harness claude --arg cwd "$cwd" --arg id "$session_id" \
+      --arg title "$title" --arg model "$model" '
+        {ts:$ts, harness:$harness, cwd:$cwd, session_id:$id,
+         model:(if ($model|length)>0 then $model else null end),
+         title:(if ($title|length)>0 then ($title|.[0:200]) else null end)}
+      ' 2>/dev/null >>"$tmp_claude"
+  done < <(ls -t "$HOME"/.claude/projects/*/*.jsonl 2>/dev/null | head -n 60)
+) &
+pid_claude=$!
+
+# --- OpenCode: opencode session list already gives id/title/directory/updated globally ---
+(
+  opencode session list --format json -n 60 2>/dev/null | jq -c '
+    .[] | {ts:((.updated // 0)/1000|floor), harness:"opencode", cwd:(.directory // null),
+           session_id:.id, model:null, title:(.title // null)}' >>"$tmp_opencode" 2>/dev/null
+) &
+pid_opencode=$!
+
+# --- Cursor: ~/.cursor/chats/<workspaceHash>/<chatId>/store.db (sqlite, meta row "0" is hex-encoded JSON) ---
+(
+  for db in "$HOME"/.cursor/chats/*/*/store.db; do
+    [ -f "$db" ] || continue
+    raw="$(sqlite3 "$db" "select value from meta where key='0';" 2>/dev/null)"
+    [ -n "$raw" ] || continue
+    json="$(printf '%s' "$raw" | xxd -r -p 2>/dev/null)"
+    [ -n "$json" ] || continue
+    ws_hash="$(basename "$(dirname "$(dirname "$db")")")"
+    printf '%s' "$json" | jq -c --arg wh "$ws_hash" '
+      {ts:((.createdAt // 0)/1000|floor), harness:"cursor", cwd:null, workspace_hash:$wh,
+       session_id:.agentId, model:(.lastUsedModel // null), title:(.name // null)}' >>"$tmp_cursor" 2>/dev/null
+  done
+) &
+pid_cursor=$!
+
+wait "$pid_claude" "$pid_opencode" "$pid_cursor" 2>/dev/null
+cat "$tmp_claude" "$tmp_opencode" "$tmp_cursor" >"$tmp"
+
+# Cursor's chat-storage folders are named md5(absolute workspace path) — that can't
+# be reversed on its own, but Claude/OpenCode already give us real cwds, so build a
+# hash->path map from those and use it to resolve matching Cursor folders too.
+map_obj="{}"
+while IFS= read -r p; do
+  [ -n "$p" ] || continue
+  h="$(printf '%s' "$p" | md5)"
+  map_obj="$(jq -c --arg h "$h" --arg p "$p" '. + {($h): $p}' <<<"$map_obj" 2>/dev/null)"
+done < <(jq -r 'select(.cwd != null) | .cwd' "$tmp" 2>/dev/null | sort -u)
+jq -c --argjson m "$map_obj" '
+  if .harness == "cursor" and .cwd == null and (.workspace_hash // "") != "" and ($m[.workspace_hash] != null)
+  then .cwd = $m[.workspace_hash]
+  else . end | del(.workspace_hash)
+' "$tmp" 2>/dev/null >"$tmp.resolved" && mv "$tmp.resolved" "$tmp"
+
+if [ "$mode" != "select" ]; then
+  printf '\r\033[2K'  # clear the loading message
+fi
+
+# --- merge, filter, sort, cap ---
+sorted="$(jq -s --arg filter "$filter" --argjson limit "$limit" '
+  map(select(.session_id != null)) |
+  map(select(.title != null and (.title | gsub("^\\s+|\\s+$";"") | length) > 0)) |
+  map(select(
+    ($filter|length)==0 or
+    ((((.cwd // "") + " " + (.title // "")) | ascii_downcase) | contains($filter|ascii_downcase))
+  )) |
+  sort_by(-.ts) | .[0:$limit]
+' "$tmp" 2>/dev/null)"
+
+count="$(printf '%s' "$sorted" | jq 'length' 2>/dev/null)"
+count="${count:-0}"
+if [ "$count" -eq 0 ]; then
+  echo "No sessions found${filter:+ matching \"$filter\"}."
+  exit 0
+fi
+
+# --- resolve OpenCode models (not in `session list`, only `export` has it) for
+# just the rows actually being shown, in parallel, since each export call is slow ---
+oc_ids="$(printf '%s' "$sorted" | jq -r '.[] | select(.harness=="opencode") | .session_id' 2>/dev/null)"
+if [ -n "$oc_ids" ]; then
+  tmp_models="$(mktemp "${TMPDIR:-/tmp}/resume-globally-models.XXXXXX")"
+  trap 'rm -f "$tmp" "$tmp_claude" "$tmp_opencode" "$tmp_cursor" "$tmp_models"' EXIT
+  # Cap concurrency: too many `opencode export` calls at once (each pulls a large
+  # payload) was overwhelming something and causing parse errors.
+  oc_max_parallel=4
+  oc_pids=()
+  while IFS= read -r sid; do
+    [ -n "$sid" ] || continue
+    if [ "${#oc_pids[@]}" -ge "$oc_max_parallel" ]; then
+      wait "${oc_pids[0]}" 2>/dev/null
+      oc_pids=("${oc_pids[@]:1}")
+    fi
+    (
+      m="$(opencode export "$sid" 2>/dev/null | jq -r '
+        if .info.model.providerID and .info.model.id
+        then .info.model.providerID + "/" + .info.model.id
+        else empty end' 2>/dev/null)"
+      [ -n "$m" ] && printf '%s\t%s\n' "$sid" "$m" >>"$tmp_models"
+    ) &
+    oc_pids+=("$!")
+  done <<<"$oc_ids"
+  wait "${oc_pids[@]}" 2>/dev/null
+  model_map="{}"
+  while IFS=$'\t' read -r sid m; do
+    [ -n "$sid" ] || continue
+    model_map="$(jq -c --arg k "$sid" --arg v "$m" '. + {($k): $v}' <<<"$model_map" 2>/dev/null)"
+  done <"$tmp_models"
+  sorted="$(jq -c --argjson m "$model_map" '
+    map(if .harness=="opencode" and .model==null and ($m[.session_id] != null)
+        then .model = $m[.session_id] else . end)
+  ' <<<"$sorted" 2>/dev/null)"
+fi
+
+# --- colors ---
+C_RESET=$'\033[0m'
+C_DIM=$'\033[2m'
+C_CLAUDE=$'\033[38;5;209m'
+C_CURSOR=$'\033[38;5;75m'
+C_OPENCODE=$'\033[38;5;114m'
+C_DATE=$'\033[38;5;245m'
+C_MODEL=$'\033[38;5;250m'
+C_CWD=$'\033[38;5;244m'
+C_TITLE=$'\033[97m'
+C_FLAG=$'\033[93m'
+SEL_ON=$'\033[1;7m'
+
+# --- terminal width -> column budget ---
+width="${COLUMNS:-0}"
+case "$width" in ''|*[!0-9]*) width=0 ;; esac
+if [ "$width" -le 0 ]; then
+  # `stty size` queries the tty's window size directly (rows cols) via ioctl,
+  # which works even when TERM/terminfo makes `tput cols` fail in a popup.
+  dims="$( { stty size </dev/tty; } 2>/dev/null )"
+  width="${dims#* }"
+  case "$width" in ''|*[!0-9]*) width=0 ;; esac
+fi
+if [ "$width" -le 0 ]; then
+  width="$(tput cols 2>/dev/null || echo 0)"
+  case "$width" in ''|*[!0-9]*) width=0 ;; esac
+fi
+[ "$width" -gt 0 ] || width=120
+idx_w=4 harness_w=9 date_w=10 model_w=30 cwd_w=16
+title_w=$((width - idx_w - harness_w - date_w - model_w - cwd_w - 6))
+[ "$title_w" -ge 30 ] || title_w=30
+
+today_str="$(date +%Y-%m-%d)"
+yesterday_str="$(date -v-1d +%Y-%m-%d 2>/dev/null || date -d yesterday +%Y-%m-%d 2>/dev/null)"
+
+trunc() { # $1=text $2=width
+  local t="$1" w="$2"
+  if [ "${#t}" -gt "$w" ]; then
+    printf '%s' "${t:0:$((w - 1))}…"
+  else
+    printf '%s' "$t"
+  fi
+}
+
+trunc_left() { # $1=text $2=width -- keep the tail (e.g. for paths), ellipsis on the left
+  local t="$1" w="$2"
+  if [ "${#t}" -gt "$w" ]; then
+    printf '…%s' "${t: -$((w - 1))}"
+  else
+    printf '%s' "$t"
+  fi
+}
+
+declare -A flag_map=()
+if [ -f "$flags_file" ]; then
+  while IFS=$'\t' read -r k v; do
+    [ -n "$k" ] || continue
+    flag_map["$k"]="$v"
+  done < <(jq -r 'to_entries[] | "\(.key)\t\(.value)"' "$flags_file" 2>/dev/null)
+fi
+
+declare -a harnesses cwds ids models titles plains coloreds flagged
+i=0
+while IFS=$'\t' read -r ts harness cwd id model title; do
+  day_ts="$(date -r "$ts" +%Y-%m-%d 2>/dev/null || echo "")"
+  if [ "$day_ts" = "$today_str" ]; then
+    when="$(date -r "$ts" "+%H:%M" 2>/dev/null || echo "?")"
+  elif [ "$day_ts" = "$yesterday_str" ]; then
+    when="Yday $(date -r "$ts" "+%H:%M" 2>/dev/null || echo "?")"
+  elif [ -n "$day_ts" ] && [ $(( $(date +%s) - ts )) -lt 604800 ]; then
+    when="$(date -r "$ts" "+%a %H:%M" 2>/dev/null || echo "?")"
+  else
+    when="$(date -r "$ts" "+%b %d" 2>/dev/null || echo "?")"
+  fi
+
+  short_cwd="?"
+  if [ "$cwd" != "(unknown cwd)" ] && [ -n "$cwd" ]; then
+    short_cwd="$([ "$cwd" = "$HOME" ] && echo "~" || basename "$cwd")"
+  fi
+
+  model_disp="$(trunc "${model:-?}" "$model_w")"
+  cwd_disp="$(trunc "$short_cwd" "$cwd_w")"
+  title_disp="$(trunc "${title:-(untitled)}" "$title_w")"
+
+  case "$harness" in
+    claude)   hc="$C_CLAUDE" ;;
+    cursor)   hc="$C_CURSOR" ;;
+    opencode) hc="$C_OPENCODE" ;;
+    *)        hc="$C_RESET" ;;
+  esac
+
+  harnesses[i]="$harness"; cwds[i]="$cwd"; ids[i]="$id"; models[i]="$model"; titles[i]="$title"
+
+  if [ -n "${flag_map[$id]+x}" ]; then
+    [ "${flag_map[$id]}" = "true" ] && flagged[i]=1 || flagged[i]=0
+  else
+    case "$(printf '%s' "$title" | tr '[:upper:]' '[:lower:]')" in
+      *orchestrator*) flagged[i]=1 ;;
+      *) flagged[i]=0 ;;
+    esac
+  fi
+
+  plain="$(printf '[%2d] %-8s %-*s %-*s %-*s %s' \
+    "$((i + 1))" "$harness" "$model_w" "$model_disp" "$cwd_w" "$cwd_disp" "$date_w" "$when" "$title_disp")"
+  colored="$(printf '%s[%2d]%s %s%-8s%s %s%-*s%s %s%-*s%s %s%-*s%s %s%s%s' \
+    "$C_DIM" "$((i + 1))" "$C_RESET" \
+    "$hc" "$harness" "$C_RESET" \
+    "$C_MODEL" "$model_w" "$model_disp" "$C_RESET" \
+    "$C_CWD" "$cwd_w" "$cwd_disp" "$C_RESET" \
+    "$C_DATE" "$date_w" "$when" "$C_RESET" \
+    "$C_TITLE" "$title_disp" "$C_RESET")"
+
+  plains[i]="$plain"
+  coloreds[i]="$colored"
+
+  if [ "$mode" = "list" ]; then
+    if [ "${flagged[i]:-0}" = "1" ]; then
+      printf '%s● %s%s\n' "$C_FLAG" "$C_RESET" "$colored"
+    else
+      printf '  %s\n' "$colored"
+    fi
+  fi
+  i=$((i + 1))
+done < <(printf '%s' "$sorted" | jq -r '.[] |
+  [.ts, .harness, (.cwd // "(unknown cwd)"), .session_id, (.model // "?"), (.title // "(untitled)")]
+  | @tsv' 2>/dev/null)
+
+if [ "$mode" = "list" ]; then
+  exit 0
+fi
+
+if [ "$mode" = "select" ]; then
+  choice="$select_idx"
+  case "$choice" in
+    ''|*[!0-9]*) echo "Not a number: '$choice'"; exit 1 ;;
+  esac
+  idx=$((choice - 1))
+else
+  # --- interactive arrow-key picker ---
+  # Runs in the terminal's alternate screen buffer (same mechanism as less/vim/htop):
+  # cursor moves are confined to an isolated screen and never touch real scrollback,
+  # and redraws use absolute positioning instead of relative "move up N lines" math.
+  sel=0
+  view_start=0
+  quit=0
+
+  # Window the list to the terminal's actual height so a list taller than the
+  # screen scrolls properly instead of pushing the selection off-screen.
+  height="${LINES:-0}"
+  case "$height" in ''|*[!0-9]*) height=0 ;; esac
+  if [ "$height" -le 0 ]; then
+    dims2="$( { stty size </dev/tty; } 2>/dev/null )"
+    height="${dims2%% *}"
+    case "$height" in ''|*[!0-9]*) height=0 ;; esac
+  fi
+  [ "$height" -gt 0 ] || height=24
+  visible_rows=$((height - 2))
+  [ "$visible_rows" -ge 5 ] || visible_rows=5
+  [ "$visible_rows" -le "$count" ] || visible_rows=$count
+
+  cleanup() { printf '\033[?25h\033[?1049l'; }
+  trap cleanup EXIT
+  printf '\033[?1049h\033[?25l'  # enter alt screen, hide cursor
+  redraw() {
+    if [ "$sel" -lt "$view_start" ]; then
+      view_start=$sel
+    elif [ "$sel" -ge $((view_start + visible_rows)) ]; then
+      view_start=$((sel - visible_rows + 1))
+    fi
+    printf '\033[H'  # cursor to top-left, absolute
+    local j last=$((view_start + visible_rows - 1))
+    [ "$last" -le $((count - 1)) ] || last=$((count - 1))
+    for ((j = view_start; j <= last; j++)); do
+      printf '\033[2K'
+      if [ "${flagged[j]:-0}" = "1" ]; then
+        mark="${C_FLAG}●${C_RESET}"
+      else
+        mark=" "
+      fi
+      if [ "$j" -eq "$sel" ]; then
+        printf '%s %s%s%s\r\n' "$mark" "$SEL_ON" "${plains[$j]}" "$C_RESET"
+      else
+        printf '%s %s\r\n' "$mark" "${coloreds[$j]}"
+      fi
+    done
+    if [ "$count" -gt "$visible_rows" ]; then
+      printf '\033[2K%s-- %d/%d --%s\r\n' "$C_DIM" "$((sel + 1))" "$count" "$C_RESET"
+    fi
+  }
+  redraw
+  while :; do
+    IFS= read -rsn1 key
+    if [ "$key" = $'\033' ]; then
+      rest=""
+      IFS= read -rsn2 -t 0.03 rest
+      key+="$rest"
+    fi
+    case "$key" in
+      $'\033[A') sel=$(( (sel - 1 + count) % count )); redraw ;;
+      $'\033[B') sel=$(( (sel + 1) % count )); redraw ;;
+      ' ') flagged[sel]=$(( 1 - ${flagged[sel]:-0} )); save_flag "${ids[sel]}" "${flagged[sel]}"; redraw ;;
+      ""|$'\n'|$'\r') break ;;
+      q|$'\033') quit=1; break ;;
+    esac
+  done
+  cleanup
+  trap - EXIT
+  [ "$quit" -eq 1 ] && exit 0
+  idx=$sel
+fi
+
+if [ "$idx" -lt 0 ] || [ "$idx" -ge "$count" ]; then
+  echo "No such entry."
+  exit 1
+fi
+
+harness="${harnesses[$idx]}"
+session_id="${ids[$idx]}"
+cwd="${cwds[$idx]}"
+[ "$cwd" = "(unknown cwd)" ] && cwd="$HOME"
+
+echo "selected idx=$idx harness=$harness session_id=$session_id cwd=$cwd" >>"$debug_log" 2>&1
+
+case "$harness" in
+  claude)   kind=claude;   resume_args=(--resume "$session_id") ;;
+  cursor)   kind=cursor;   resume_args=(--resume "$session_id" --trust) ;;
+  opencode) kind=opencode; resume_args=(--session "$session_id") ;;
+  *) echo "Unknown harness: $harness"; pause_and_exit 1 ;;
+esac
+
+target_pane="${HERDR_PANE_ID:-}"
+if [ -z "$target_pane" ]; then
+  # Popups run with no HERDR_PANE_ID; fall back to querying the actual pane.
+  current_out="$(herdr pane current 2>&1)"
+  echo "HERDR_PANE_ID unset, herdr pane current=$current_out" >>"$debug_log"
+  target_pane="$(printf '%s' "$current_out" | jq -r '.result.pane.pane_id // empty' 2>/dev/null)"
+fi
+
+if [ -z "$target_pane" ]; then
+  echo "Not inside a herdr pane. Run this yourself:"
+  echo "  cd \"$cwd\" && $kind ${resume_args[*]}"
+  pause_and_exit 0
+fi
+
+# Everything from here is backgrounded and detached so the popup can close
+# immediately on selection instead of waiting through the split + retry delays;
+# progress/errors still land in $debug_log for troubleshooting.
+(
+  trap '' HUP  # survive the popup's terminal closing right after this backgrounds
+  split_out="$(herdr pane split --pane "$target_pane" --direction right --ratio 0.5 --cwd "$cwd" 2>&1)"
+  echo "split_out=$split_out" >>"$debug_log" 2>&1
+  new_pane="$(printf '%s' "$split_out" | jq -r '.result.pane.pane_id // empty' 2>/dev/null)"
+  if [ -z "$new_pane" ]; then
+    echo "Failed to open a new pane: $split_out" >>"$debug_log" 2>&1
+    exit 1
+  fi
+
+  suffix="$(date +%s)"
+  attempt=1
+  delay=1
+  while :; do
+    sleep "$delay"  # let the freshly split pane's shell finish initializing
+    start_out="$(herdr agent start "resume-$suffix" --kind "$kind" --pane "$new_pane" -- "${resume_args[@]}" 2>&1)"
+    echo "start_out (attempt $attempt)=$start_out" >>"$debug_log" 2>&1
+    printf '%s' "$start_out" | jq -e '.error' >/dev/null 2>&1 || break
+    if [ "$attempt" -ge 3 ]; then
+      echo "Gave up after $attempt attempts: $start_out" >>"$debug_log" 2>&1
+      exit 1
+    fi
+    attempt=$((attempt + 1))
+    delay=2
+  done
+) </dev/null >/dev/null 2>&1 &
+disown
+exit 0
