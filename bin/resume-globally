@@ -442,7 +442,12 @@ else
         printf '\r\n'
       fi
     done
-    printf '\033[2K%s↑↓ move   tab switch search/list   space flag (in list)   enter resume   esc clear/quit%s\r\n' \
+    # No trailing \r\n on this last line: if the total header+rows+footer line
+    # count exactly fills the terminal height, one more linefeed here would
+    # push the cursor past the last row and scroll the whole alt-screen up by
+    # one line -- shoving the header (printed first) off the top while this
+    # footer (printed last) stays put, making the search box appear to vanish.
+    printf '\033[2K%s↑↓ move   tab switch search/list   space flag (in list)   enter resume   esc clear/quit%s' \
       "$C_DIM" "$C_RESET"
   }
   redraw
