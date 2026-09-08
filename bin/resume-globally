@@ -221,6 +221,7 @@ C_CWD=$'\033[38;5;244m'
 C_TITLE=$'\033[97m'
 C_FLAG=$'\033[93m'
 SEL_ON=$'\033[1;7m'
+SEL_DIM=$'\033[2;7m'  # softer highlight for the selected row while focus is in the search box
 
 # --- terminal width -> column budget ---
 width="${COLUMNS:-0}"
@@ -358,6 +359,7 @@ else
   view_start=0
   quit=0
   query=""
+  focus="search"  # "search" or "list" -- toggled with tab; typing always snaps back to "search"
 
   # `visible` maps picker-row -> index into the full harnesses/cwds/... arrays,
   # recomputed on every query change; `sel`/`view_start` index into `visible`,
@@ -411,10 +413,17 @@ else
       view_start=0
     fi
     printf '\033[H'  # cursor to top-left, absolute
-    printf '\033[2K%s/%s%s%s \033[0m\r\n' "$C_TITLE" "$query" "$C_RESET" "$SEL_ON"
+    printf '\033[2K'
+    if [ "$focus" = "search" ]; then
+      printf '%s Search: %s%s %s(%d/%d)%s\r\n' "$SEL_ON" "$query" "$SEL_ON" "$C_DIM" "$vcount" "$count" "$C_RESET"
+    else
+      printf '%s Search: %s  (%d/%d)%s\r\n' "$C_DIM" "$query" "$vcount" "$count" "$C_RESET"
+    fi
     # Always print exactly $visible_rows rows (padding with blanks) so a redraw
     # after the list shrinks (filtering) fully overwrites the previous longer one.
-    local j orig row_end=$((view_start + visible_rows - 1))
+    local j orig row_end=$((view_start + visible_rows - 1)) row_style
+    row_style="$SEL_ON"
+    [ "$focus" = "list" ] || row_style="$SEL_DIM"
     for ((j = view_start; j <= row_end; j++)); do
       printf '\033[2K'
       if [ "$j" -lt "$vcount" ]; then
@@ -425,7 +434,7 @@ else
           mark=" "
         fi
         if [ "$j" -eq "$sel" ]; then
-          printf '%s %s%s%s\r\n' "$mark" "$SEL_ON" "${plains[$orig]}" "$C_RESET"
+          printf '%s %s%s%s\r\n' "$mark" "$row_style" "${plains[$orig]}" "$C_RESET"
         else
           printf '%s %s\r\n' "$mark" "${coloreds[$orig]}"
         fi
@@ -433,14 +442,8 @@ else
         printf '\r\n'
       fi
     done
-    printf '\033[2K'
-    if [ "$vcount" -eq 0 ]; then
-      printf '%sNo matches%s\r\n' "$C_DIM" "$C_RESET"
-    elif [ "$vcount" -gt "$visible_rows" ]; then
-      printf '%s-- %d/%d --%s\r\n' "$C_DIM" "$((sel + 1))" "$vcount" "$C_RESET"
-    else
-      printf '\r\n'
-    fi
+    printf '\033[2K%s↑↓ move   tab switch search/list   space flag (in list)   enter resume   esc clear/quit%s\r\n' \
+      "$C_DIM" "$C_RESET"
   }
   redraw
   # A lone Escape and an arrow key both start with the same byte, so a short
@@ -472,27 +475,34 @@ else
     case "$key" in
       $'\033[A') [ "$vcount" -gt 0 ] && sel=$(( (sel - 1 + vcount) % vcount )); redraw ;;
       $'\033[B') [ "$vcount" -gt 0 ] && sel=$(( (sel + 1) % vcount )); redraw ;;
-      $'\t')
-        if [ "$vcount" -gt 0 ]; then
-          orig=${visible[sel]}
-          flagged[orig]=$(( 1 - ${flagged[orig]:-0} ))
-          save_flag "${ids[orig]}" "${flagged[orig]}"
+      $'\t')  # jump between the search box and the list
+        [ "$focus" = "search" ] && focus="list" || focus="search"
+        redraw ;;
+      ' ')
+        if [ "$focus" = "list" ]; then
+          if [ "$vcount" -gt 0 ]; then
+            orig=${visible[sel]}
+            flagged[orig]=$(( 1 - ${flagged[orig]:-0} ))
+            save_flag "${ids[orig]}" "${flagged[orig]}"
+          fi
+        else
+          query+=" "; focus="search"; filter_visible; sel=0; view_start=0
         fi
         redraw ;;
       $'\177'|$'\010')  # backspace
-        if [ -n "$query" ]; then query="${query%?}"; filter_visible; sel=0; view_start=0; fi
+        if [ -n "$query" ]; then query="${query%?}"; focus="search"; filter_visible; sel=0; view_start=0; fi
         redraw ;;
       $'\025')  # Ctrl-U: clear query
-        if [ -n "$query" ]; then query=""; filter_visible; sel=0; view_start=0; fi
+        if [ -n "$query" ]; then query=""; focus="search"; filter_visible; sel=0; view_start=0; fi
         redraw ;;
       ""|$'\n'|$'\r') [ "$vcount" -gt 0 ] && break ;;
       $'\033')
         if [ -n "$query" ]; then
-          query=""; filter_visible; sel=0; view_start=0; redraw
+          query=""; focus="search"; filter_visible; sel=0; view_start=0; redraw
         else
           quit=1; break
         fi ;;
-      [[:print:]]) query+="$key"; filter_visible; sel=0; view_start=0; redraw ;;
+      [[:print:]]) query+="$key"; focus="search"; filter_visible; sel=0; view_start=0; redraw ;;
     esac
   done
   cleanup
