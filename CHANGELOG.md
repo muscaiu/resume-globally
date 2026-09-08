@@ -1,37 +1,80 @@
 # Changelog
 
+All notable changes to this plugin are documented here. Versioning follows
+[SemVer](https://semver.org): MAJOR.MINOR.PATCH — MINOR for new capabilities,
+PATCH for fixes to existing behavior.
+
+## 0.3.1
+
+### Added
+- Legend line now explains the yellow flag dot ("orchestrator-related").
+
+## 0.3.0
+
+### Fixed
+- **OpenCode sessions could go missing entirely.** `opencode session list`
+  turns out to silently scope its output to whatever project the *caller's*
+  own cwd belongs to (undocumented — contradicts what the returned
+  id/title/directory JSON implies). Since the plugin's popup always runs
+  from its own plugin-root directory, OpenCode rows could vanish
+  completely. Now reads `opencode.db` (sqlite) directly instead — the same
+  approach already used for Cursor, and genuinely global across every
+  project.
+
+### Improved
+- **Orchestrator-session detection**, across all three harnesses:
+  - Claude: previously only matched the word "orchestrator" in the title
+    (7 of 44 recent sessions). Now checks the transcript for the badge
+    `/orchestrator`'s own SessionStart hook re-injects whenever the mode is
+    active for that project — catches 27 of 44.
+  - OpenCode: now reads the `agent` column directly from its DB instead of
+    guessing from the title.
+  - Cursor: no fix possible — message content is AES-encrypted per-session
+    and the store's metadata has no such field. Manual flagging (`space`,
+    list-focused) remains the only option for this harness.
+  - Title-substring match is kept only as a last-resort fallback for all
+    three.
+- Model lookups for OpenCode sessions now come straight from the DB instead
+  of a slow, occasionally-flaky per-row `opencode export` call — faster and
+  more reliable at once.
+
+## 0.2.2
+
+### Fixed
+- Selected row lost all per-column color, rendering as a single unreadable
+  plain-white block. Now keeps each column's own color (harness, model,
+  date, title) with a background highlight underneath instead of replacing
+  them with plain reverse video.
+
+## 0.2.1
+
+### Fixed
+- Search box header could scroll off-screen and disappear entirely when the
+  list exactly filled the terminal height (header + rows + footer summing
+  to precisely the visible height pushed the last line's newline past the
+  bottom, scrolling everything up by one).
+- Two Escape presses close together could land inside the same key-read
+  disambiguation window and get silently dropped instead of
+  clearing-then-quitting.
+- Ctrl-C could leave the terminal stuck in alt-screen mode (hidden cursor,
+  no prompt) if it killed the script before cleanup ran.
+- Popup opened as a full-screen overlay instead of a properly sized popup.
+
 ## 0.2.0
 
-- Fix: OpenCode sessions could go missing entirely. `opencode session list`
-  silently scopes its output to whatever project the caller's own cwd
-  belongs to; since the plugin's popup always runs from its own plugin-root
-  directory, OpenCode rows could vanish completely. Now reads
-  `opencode.db` (sqlite) directly instead, which is genuinely global across
-  every project.
-- Improve: orchestrator-session detection. Previously only matched the word
-  "orchestrator" in the title. Claude now checks the transcript for the
-  badge `/orchestrator`'s SessionStart hook re-injects when the mode is
-  active; OpenCode now reads the `agent` column directly from its DB.
-  Cursor has no reliable on-disk signal (message content is encrypted) —
-  manual flagging remains the only option there.
-- Add: live type-to-search in the interactive picker, with a two-region
-  focus model (search box / list) — `tab` switches between them, `space`
-  flags a session while the list has focus.
-- Add: always-visible legend line at the bottom of the picker.
-- Fix: selected row lost all per-column color (rendered as an unreadable
-  plain block); now keeps each column's color with a background highlight
-  underneath.
-- Fix: search box header could scroll off-screen and disappear when the
-  list exactly filled the terminal height.
-- Fix: two Escape presses close together could land in the same key-read
-  window and get silently dropped instead of clearing-then-quitting.
-- Fix: Ctrl-C could leave the terminal stuck in alt-screen mode if it
-  killed the script before cleanup ran.
-- Fix: popup opened as a full-screen overlay instead of a sized popup.
-- Add: MIT license, README, preview screenshot.
+### Added
+- Live type-to-search in the interactive picker — matches harness, model,
+  folder, and title as you type, no subprocess spawned per keystroke.
+- Two-region focus model: opens focused in the search box; `tab` jumps down
+  into the list and back. `space` flags a session while the list has focus.
+- Always-visible legend line at the bottom of the picker.
 
 ## 0.1.0
 
+### Added
 - Initial release: popup pane listing recent sessions across Claude Code,
   Cursor, and OpenCode, read directly from each harness's own on-disk
-  session data. Arrow-key picker, resume into a new herdr pane.
+  session data — no hooks, logging, or plugins required on their end.
+- Arrow-key picker; `enter` resumes the selected session in a new herdr
+  pane.
+- MIT license, README, install/keybind instructions, preview screenshot.
