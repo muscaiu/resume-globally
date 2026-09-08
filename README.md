@@ -38,6 +38,10 @@ resume-globally --list         # print only
 resume-globally --select N     # resume entry N non-interactively
 ```
 
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).
+
 ## License
 
 MIT
