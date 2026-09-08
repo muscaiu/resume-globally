@@ -270,7 +270,7 @@ if [ -f "$flags_file" ]; then
   done < <(jq -r 'to_entries[] | "\(.key)\t\(.value)"' "$flags_file" 2>/dev/null)
 fi
 
-declare -a harnesses cwds ids models titles plains coloreds flagged
+declare -a harnesses cwds ids models titles plains coloreds flagged haystacks
 i=0
 while IFS=$'\t' read -r ts harness cwd id model title; do
   day_ts="$(date -r "$ts" +%Y-%m-%d 2>/dev/null || echo "")"
@@ -301,6 +301,9 @@ while IFS=$'\t' read -r ts harness cwd id model title; do
   esac
 
   harnesses[i]="$harness"; cwds[i]="$cwd"; ids[i]="$id"; models[i]="$model"; titles[i]="$title"
+  # Precomputed once per row (bash's ${x,,} lowercasing is a builtin, no fork)
+  # so live search on every keystroke never has to spawn a subprocess.
+  haystacks[i]="${harness,,} ${model,,} ${cwd,,} ${title,,}"
 
   if [ -n "${flag_map[$id]+x}" ]; then
     [ "${flag_map[$id]}" = "true" ] && flagged[i]=1 || flagged[i]=0
@@ -347,13 +350,33 @@ if [ "$mode" = "select" ]; then
   esac
   idx=$((choice - 1))
 else
-  # --- interactive arrow-key picker ---
+  # --- interactive arrow-key picker with live type-to-search ---
   # Runs in the terminal's alternate screen buffer (same mechanism as less/vim/htop):
   # cursor moves are confined to an isolated screen and never touch real scrollback,
   # and redraws use absolute positioning instead of relative "move up N lines" math.
   sel=0
   view_start=0
   quit=0
+  query=""
+
+  # `visible` maps picker-row -> index into the full harnesses/cwds/... arrays,
+  # recomputed on every query change; `sel`/`view_start` index into `visible`,
+  # not into the full list, so filtering never has to touch the row data itself.
+  declare -a visible=()
+  vcount=0
+  filter_visible() {
+    visible=()
+    local qlc="${query,,}" j
+    for ((j = 0; j < count; j++)); do
+      if [ -z "$qlc" ]; then
+        visible+=("$j")
+      else
+        case "${haystacks[j]}" in *"$qlc"*) visible+=("$j") ;; esac
+      fi
+    done
+    vcount=${#visible[@]}
+  }
+  filter_visible
 
   # Window the list to the terminal's actual height so a list taller than the
   # screen scrolls properly instead of pushing the selection off-screen.
@@ -365,59 +388,117 @@ else
     case "$height" in ''|*[!0-9]*) height=0 ;; esac
   fi
   [ "$height" -gt 0 ] || height=24
-  visible_rows=$((height - 2))
+  visible_rows=$((height - 2))  # 1 header row + 1 footer row reserved
   [ "$visible_rows" -ge 5 ] || visible_rows=5
   [ "$visible_rows" -le "$count" ] || visible_rows=$count
 
   cleanup() { printf '\033[?25h\033[?1049l'; }
   trap cleanup EXIT
+  # Ctrl-C is caught by the terminal driver as SIGINT before `read` ever sees it
+  # as a byte, so it can't be handled as a normal keystroke below; trap it here
+  # instead so it still restores the terminal (exits alt screen) instead of
+  # leaving it stuck with the cursor hidden.
+  trap 'exit 130' INT TERM
   printf '\033[?1049h\033[?25l'  # enter alt screen, hide cursor
   redraw() {
-    if [ "$sel" -lt "$view_start" ]; then
-      view_start=$sel
-    elif [ "$sel" -ge $((view_start + visible_rows)) ]; then
-      view_start=$((sel - visible_rows + 1))
+    if [ "$vcount" -gt 0 ]; then
+      if [ "$sel" -lt "$view_start" ]; then
+        view_start=$sel
+      elif [ "$sel" -ge $((view_start + visible_rows)) ]; then
+        view_start=$((sel - visible_rows + 1))
+      fi
+    else
+      view_start=0
     fi
     printf '\033[H'  # cursor to top-left, absolute
-    local j last=$((view_start + visible_rows - 1))
-    [ "$last" -le $((count - 1)) ] || last=$((count - 1))
-    for ((j = view_start; j <= last; j++)); do
+    printf '\033[2K%s/%s%s%s \033[0m\r\n' "$C_TITLE" "$query" "$C_RESET" "$SEL_ON"
+    # Always print exactly $visible_rows rows (padding with blanks) so a redraw
+    # after the list shrinks (filtering) fully overwrites the previous longer one.
+    local j orig row_end=$((view_start + visible_rows - 1))
+    for ((j = view_start; j <= row_end; j++)); do
       printf '\033[2K'
-      if [ "${flagged[j]:-0}" = "1" ]; then
-        mark="${C_FLAG}●${C_RESET}"
+      if [ "$j" -lt "$vcount" ]; then
+        orig=${visible[j]}
+        if [ "${flagged[orig]:-0}" = "1" ]; then
+          mark="${C_FLAG}●${C_RESET}"
+        else
+          mark=" "
+        fi
+        if [ "$j" -eq "$sel" ]; then
+          printf '%s %s%s%s\r\n' "$mark" "$SEL_ON" "${plains[$orig]}" "$C_RESET"
+        else
+          printf '%s %s\r\n' "$mark" "${coloreds[$orig]}"
+        fi
       else
-        mark=" "
-      fi
-      if [ "$j" -eq "$sel" ]; then
-        printf '%s %s%s%s\r\n' "$mark" "$SEL_ON" "${plains[$j]}" "$C_RESET"
-      else
-        printf '%s %s\r\n' "$mark" "${coloreds[$j]}"
+        printf '\r\n'
       fi
     done
-    if [ "$count" -gt "$visible_rows" ]; then
-      printf '\033[2K%s-- %d/%d --%s\r\n' "$C_DIM" "$((sel + 1))" "$count" "$C_RESET"
+    printf '\033[2K'
+    if [ "$vcount" -eq 0 ]; then
+      printf '%sNo matches%s\r\n' "$C_DIM" "$C_RESET"
+    elif [ "$vcount" -gt "$visible_rows" ]; then
+      printf '%s-- %d/%d --%s\r\n' "$C_DIM" "$((sel + 1))" "$vcount" "$C_RESET"
+    else
+      printf '\r\n'
     fi
   }
   redraw
-  while :; do
+  # A lone Escape and an arrow key both start with the same byte, so a short
+  # read disambiguates them — but if two Escapes land close together (e.g. the
+  # user double-tapping it to clear-then-quit), both bytes can be captured in
+  # that same disambiguation window as an unrecognized 2-byte string that no
+  # case arm matches, silently swallowing both presses. `pending` requeues any
+  # bytes read but not consumed as part of a recognized sequence so nothing is
+  # ever dropped, just processed one real keystroke at a time.
+  pending=""
+  next_key() {
+    if [ -n "$pending" ]; then
+      key="${pending:0:1}"
+      pending="${pending:1}"
+      return
+    fi
     IFS= read -rsn1 key
     if [ "$key" = $'\033' ]; then
       rest=""
       IFS= read -rsn2 -t 0.03 rest
-      key+="$rest"
+      case "$rest" in
+        '[A'|'[B') key+="$rest" ;;
+        *) pending="$rest" ;;
+      esac
     fi
+  }
+  while :; do
+    next_key
     case "$key" in
-      $'\033[A') sel=$(( (sel - 1 + count) % count )); redraw ;;
-      $'\033[B') sel=$(( (sel + 1) % count )); redraw ;;
-      ' ') flagged[sel]=$(( 1 - ${flagged[sel]:-0} )); save_flag "${ids[sel]}" "${flagged[sel]}"; redraw ;;
-      ""|$'\n'|$'\r') break ;;
-      q|$'\033') quit=1; break ;;
+      $'\033[A') [ "$vcount" -gt 0 ] && sel=$(( (sel - 1 + vcount) % vcount )); redraw ;;
+      $'\033[B') [ "$vcount" -gt 0 ] && sel=$(( (sel + 1) % vcount )); redraw ;;
+      $'\t')
+        if [ "$vcount" -gt 0 ]; then
+          orig=${visible[sel]}
+          flagged[orig]=$(( 1 - ${flagged[orig]:-0} ))
+          save_flag "${ids[orig]}" "${flagged[orig]}"
+        fi
+        redraw ;;
+      $'\177'|$'\010')  # backspace
+        if [ -n "$query" ]; then query="${query%?}"; filter_visible; sel=0; view_start=0; fi
+        redraw ;;
+      $'\025')  # Ctrl-U: clear query
+        if [ -n "$query" ]; then query=""; filter_visible; sel=0; view_start=0; fi
+        redraw ;;
+      ""|$'\n'|$'\r') [ "$vcount" -gt 0 ] && break ;;
+      $'\033')
+        if [ -n "$query" ]; then
+          query=""; filter_visible; sel=0; view_start=0; redraw
+        else
+          quit=1; break
+        fi ;;
+      [[:print:]]) query+="$key"; filter_visible; sel=0; view_start=0; redraw ;;
     esac
   done
   cleanup
   trap - EXIT
-  [ "$quit" -eq 1 ] && exit 0
-  idx=$sel
+  [ "$quit" -eq 1 ] || [ "$vcount" -eq 0 ] && exit 0
+  idx=${visible[sel]}
 fi
 
 if [ "$idx" -lt 0 ] || [ "$idx" -ge "$count" ]; then

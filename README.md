@@ -30,7 +30,7 @@ Then `herdr server reload-config`.
 
 ## Usage
 
-Open the picker, filter by typing, move with arrow keys, `space` to flag a session, `enter` to resume it in a new pane, `q`/`esc` to close.
+Just start typing to search (matches harness/model/folder/title live); arrow keys to move, `tab` to flag a session, `enter` to resume it in a new pane. `esc` clears the search first, `esc` again (or `ctrl+c`) closes the picker.
 
 ```
 resume-globally [filter]       # interactive picker
