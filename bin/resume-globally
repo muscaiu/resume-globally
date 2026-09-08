@@ -97,22 +97,49 @@ fi
         ' 2>/dev/null)"
     fi
     model="$(grep -m1 -F '"type":"assistant"' "$f" 2>/dev/null | jq -r '.message.model // empty' 2>/dev/null)"
+    # /orchestrator's own command text (re-injected into the transcript by its
+    # SessionStart hook whenever the mode is active for this project) always
+    # carries this emoji+text badge, so it's a much more reliable "this
+    # session touched orchestrator mode" signal than matching the title
+    # against the word "orchestrator" (which only catches the one session
+    # where the command itself was literally typed).
+    orch=false
+    grep -qF '🎭 ORCHESTRATOR' "$f" 2>/dev/null && orch=true
 
     jq -nc --argjson ts "$ts" --arg harness claude --arg cwd "$cwd" --arg id "$session_id" \
-      --arg title "$title" --arg model "$model" '
+      --arg title "$title" --arg model "$model" --argjson orch "$orch" '
         {ts:$ts, harness:$harness, cwd:$cwd, session_id:$id,
          model:(if ($model|length)>0 then $model else null end),
-         title:(if ($title|length)>0 then ($title|.[0:200]) else null end)}
+         title:(if ($title|length)>0 then ($title|.[0:200]) else null end),
+         orch:$orch}
       ' 2>/dev/null >>"$tmp_claude"
   done < <(ls -t "$HOME"/.claude/projects/*/*.jsonl 2>/dev/null | head -n 60)
 ) &
 pid_claude=$!
 
-# --- OpenCode: opencode session list already gives id/title/directory/updated globally ---
+# --- OpenCode: read its sqlite DB directly instead of `opencode session list` ---
+# The CLI command turns out to silently scope results to whatever project the
+# *caller's* cwd resolves to (undocumented, and not what the id/title/directory
+# JSON output implies) -- sessions from any other project are just missing from
+# its output, which is how this went unnoticed until the plugin's popup always
+# ran from its own plugin-root cwd. The underlying DB has no such scoping, and
+# conveniently also has `agent`/`model` columns directly on each row, so this
+# also replaces the old separate slow/flaky `opencode export`-based model and
+# orchestrator-detection lookups below with data that's already right here.
 (
-  opencode session list --format json -n 60 2>/dev/null | jq -c '
-    .[] | {ts:((.updated // 0)/1000|floor), harness:"opencode", cwd:(.directory // null),
-           session_id:.id, model:null, title:(.title // null)}' >>"$tmp_opencode" 2>/dev/null
+  db="$HOME/.local/share/opencode/opencode.db"
+  if [ -f "$db" ]; then
+    sqlite3 -json "$db" "
+      select id, directory, title, time_updated, agent, model
+      from session order by time_updated desc limit 60;
+    " 2>/dev/null | jq -c '
+      .[] | {ts:((.time_updated // 0)/1000|floor), harness:"opencode", cwd:(.directory // null),
+             session_id:.id,
+             model:(if .model == null then null
+                    else (try (.model | fromjson | (.providerID // "") + "/" + (.id // "")) catch null) end),
+             title:(.title // null), orch:(.agent == "orchestrator")}
+    ' >>"$tmp_opencode" 2>/dev/null
+  fi
 ) &
 pid_opencode=$!
 
@@ -125,9 +152,14 @@ pid_opencode=$!
     json="$(printf '%s' "$raw" | xxd -r -p 2>/dev/null)"
     [ -n "$json" ] || continue
     ws_hash="$(basename "$(dirname "$(dirname "$db")")")"
+    # No reliable on-disk orchestrator signal for Cursor: message content is
+    # AES-encrypted per-session (blobEncryptionKey in meta) and the meta row
+    # itself carries only Cursor's own agent mode ("default"/"agent"/etc, an
+    # unrelated concept), never anything about our orchestrator setup. Manual
+    # flagging (space in the picker) is the only option for this harness.
     printf '%s' "$json" | jq -c --arg wh "$ws_hash" '
       {ts:((.createdAt // 0)/1000|floor), harness:"cursor", cwd:null, workspace_hash:$wh,
-       session_id:.agentId, model:(.lastUsedModel // null), title:(.name // null)}' >>"$tmp_cursor" 2>/dev/null
+       session_id:.agentId, model:(.lastUsedModel // null), title:(.name // null), orch:false}' >>"$tmp_cursor" 2>/dev/null
   done
 ) &
 pid_cursor=$!
@@ -170,43 +202,6 @@ count="${count:-0}"
 if [ "$count" -eq 0 ]; then
   echo "No sessions found${filter:+ matching \"$filter\"}."
   exit 0
-fi
-
-# --- resolve OpenCode models (not in `session list`, only `export` has it) for
-# just the rows actually being shown, in parallel, since each export call is slow ---
-oc_ids="$(printf '%s' "$sorted" | jq -r '.[] | select(.harness=="opencode") | .session_id' 2>/dev/null)"
-if [ -n "$oc_ids" ]; then
-  tmp_models="$(mktemp "${TMPDIR:-/tmp}/resume-globally-models.XXXXXX")"
-  trap 'rm -f "$tmp" "$tmp_claude" "$tmp_opencode" "$tmp_cursor" "$tmp_models"' EXIT
-  # Cap concurrency: too many `opencode export` calls at once (each pulls a large
-  # payload) was overwhelming something and causing parse errors.
-  oc_max_parallel=4
-  oc_pids=()
-  while IFS= read -r sid; do
-    [ -n "$sid" ] || continue
-    if [ "${#oc_pids[@]}" -ge "$oc_max_parallel" ]; then
-      wait "${oc_pids[0]}" 2>/dev/null
-      oc_pids=("${oc_pids[@]:1}")
-    fi
-    (
-      m="$(opencode export "$sid" 2>/dev/null | jq -r '
-        if .info.model.providerID and .info.model.id
-        then .info.model.providerID + "/" + .info.model.id
-        else empty end' 2>/dev/null)"
-      [ -n "$m" ] && printf '%s\t%s\n' "$sid" "$m" >>"$tmp_models"
-    ) &
-    oc_pids+=("$!")
-  done <<<"$oc_ids"
-  wait "${oc_pids[@]}" 2>/dev/null
-  model_map="{}"
-  while IFS=$'\t' read -r sid m; do
-    [ -n "$sid" ] || continue
-    model_map="$(jq -c --arg k "$sid" --arg v "$m" '. + {($k): $v}' <<<"$model_map" 2>/dev/null)"
-  done <"$tmp_models"
-  sorted="$(jq -c --argjson m "$model_map" '
-    map(if .harness=="opencode" and .model==null and ($m[.session_id] != null)
-        then .model = $m[.session_id] else . end)
-  ' <<<"$sorted" 2>/dev/null)"
 fi
 
 # --- colors ---
@@ -279,7 +274,7 @@ fi
 
 declare -a harnesses cwds ids models titles plains coloreds flagged haystacks
 i=0
-while IFS=$'\t' read -r ts harness cwd id model title; do
+while IFS=$'\t' read -r ts harness cwd id model title orch; do
   day_ts="$(date -r "$ts" +%Y-%m-%d 2>/dev/null || echo "")"
   if [ "$day_ts" = "$today_str" ]; then
     when="$(date -r "$ts" "+%H:%M" 2>/dev/null || echo "?")"
@@ -314,7 +309,13 @@ while IFS=$'\t' read -r ts harness cwd id model title; do
 
   if [ -n "${flag_map[$id]+x}" ]; then
     [ "${flag_map[$id]}" = "true" ] && flagged[i]=1 || flagged[i]=0
+  elif [ "$orch" = "true" ]; then
+    flagged[i]=1
   else
+    # Fallback for harnesses/cases with no reliable on-disk orchestrator
+    # signal (Cursor: message content is encrypted; old/edge-case Claude or
+    # OpenCode sessions the checks above might miss) -- title text is a
+    # weaker heuristic but better than nothing.
     case "$(printf '%s' "$title" | tr '[:upper:]' '[:lower:]')" in
       *orchestrator*) flagged[i]=1 ;;
       *) flagged[i]=0 ;;
@@ -343,7 +344,7 @@ while IFS=$'\t' read -r ts harness cwd id model title; do
   fi
   i=$((i + 1))
 done < <(printf '%s' "$sorted" | jq -r '.[] |
-  [.ts, .harness, (.cwd // "(unknown cwd)"), .session_id, (.model // "?"), (.title // "(untitled)")]
+  [.ts, .harness, (.cwd // "(unknown cwd)"), .session_id, (.model // "?"), (.title // "(untitled)"), (.orch // false)]
   | @tsv' 2>/dev/null)
 
 if [ "$mode" = "list" ]; then
