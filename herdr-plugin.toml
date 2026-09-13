@@ -2,7 +2,7 @@ id = "resume-globally"
 name = "Resume Globally"
 version = "0.3.1"
 min_herdr_version = "0.8.0"
-platforms = ["macos"]
+platforms = ["macos", "linux"]
 
 [[panes]]
 id = "resume"
