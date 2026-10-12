@@ -1,0 +1,229 @@
+"""Isolated integration fixtures. Run: python3 tests/test_discovery.py"""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "bin/resume-globally"
+BASH = shutil.which("bash")
+
+
+class DiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        self.env = {**os.environ, "HOME": str(self.home), "COLUMNS": "240",
+                    "TMPDIR": str(self.home)}
+        for key in ("PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "HERMES_HOME",
+                    "HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID"):
+            self.env.pop(key, None)
+        # Never contact a real herdr server, much less launch a real agent.
+        bindir = self.home / "bin"
+        bindir.mkdir()
+        stub = bindir / "herdr"
+        stub.write_text('#!/bin/sh\nprintf \'{"result":{}}\\n\'\n')
+        stub.chmod(0o755)
+        self.env["PATH"] = str(bindir) + os.pathsep + os.environ["PATH"]
+
+    def run_picker(self, *args):
+        result = subprocess.run([BASH, str(SCRIPT), *args], env=self.env,
+                                text=True, capture_output=True, check=True)
+        self.assertFalse(list(self.home.glob("resume-globally*")), "temporary files leaked")
+        return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", result.stdout)
+
+    def pi(self, root):
+        path = root / "nested" / "session with spaces.jsonl"
+        path.parent.mkdir(parents=True)
+        entries = [{"type": "session", "id": "pi-fixture", "cwd": str(self.home)},
+                   {"type": "session_info", "name": "Old title"},
+                   {"type": "session_info", "name": "Pi fixture"},
+                   {"type": "model_change", "provider": "test", "modelId": "fixture-model"},
+                   {"type": "message", "message": {"content": "PRIVATE_SENTINEL"}}]
+        path.write_text("\n".join(map(json.dumps, entries)) + '\n{"incomplete":')
+        (path.parent / "untitled.jsonl").write_text(json.dumps(
+            {"type": "session", "id": "pi-untitled", "cwd": str(self.home)}))
+        (path.parent / "invalid.jsonl").write_text("not json\n")
+        return path
+
+    def hermes(self, root):
+        root.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(root / "state.db")
+        self.addCleanup(db.close)
+        db.execute("pragma journal_mode=wal")
+        db.execute("pragma wal_autocheckpoint=0")
+        db.execute("create table sessions (id text, source text, title text, cwd text, model text, "
+                   "started_at real, last_activity_at real, ended_at real, hidden integer, "
+                   "archived integer, parent_session_id text)")
+        rows = [("hermes-fixture", "cli", "Hermes fixture", 0, 0),
+                ("hermes-untitled", "oneshot", None, 0, 0),
+                ("hermes-tui", "tui", "Hermes TUI", 0, 0),
+                ("hidden", "cli", "EXCLUDED_HIDDEN", 1, 0),
+                ("archived", "cli", "EXCLUDED_ARCHIVED", 0, 1),
+                ("subagent", "subagent", "EXCLUDED_SUBAGENT", 0, 0),
+                ("telegram", "telegram", "EXCLUDED_GATEWAY", 0, 0)]
+        for sid, source, title, hidden, archived in rows:
+            db.execute("insert into sessions values (?,?,?,?,?,?,?,?,?,?,?)",
+                       (sid, source, title, str(self.home), "fixture-model", 10, 20, None,
+                        hidden, archived, None))
+        db.commit()  # Keep the connection open: committed rows remain in the WAL.
+        self.assertTrue(Path(str(root / "state.db") + "-wal").exists())
+
+    def test_default_discovery_and_resume(self):
+        path = self.pi(self.home / ".pi/agent/sessions")
+        self.hermes(self.home / ".hermes")
+        output = self.run_picker("--list", "fixture")
+        self.assertIn("Pi fixture", output)
+        self.assertIn("Hermes fixture", output)
+        self.assertNotIn("PRIVATE_SENTINEL", output)
+        self.assertNotIn("Old title", output)
+        all_rows = self.run_picker("--list")
+        for text in ("(no messages)", "hermes-untitled", "Hermes TUI"):
+            self.assertIn(text, all_rows)
+        self.assertNotIn("EXCLUDED", all_rows)
+        output = self.run_picker("--select", "1", "Pi fixture")
+        self.assertIn("pi --session", output)
+        self.assertIn("session\\ with\\ spaces.jsonl", output)
+        self.assertNotIn("pi --resume", output)
+        output = self.run_picker("--select", "1", "Hermes fixture")
+        self.assertIn("hermes --resume hermes-fixture", output)
+
+    def test_overrides(self):
+        self.env["PI_CODING_AGENT_DIR"] = str(self.home / "custom-pi")
+        self.pi(self.home / "custom-pi/sessions")
+        self.env["HERMES_HOME"] = str(self.home / "custom-hermes")
+        self.hermes(self.home / "custom-hermes")
+        self.assertIn("Pi fixture", self.run_picker("--list"))
+        self.assertIn("Hermes fixture", self.run_picker("--list"))
+        self.env["PI_CODING_AGENT_SESSION_DIR"] = str(self.home / "missing")
+        self.assertNotIn("Pi fixture", self.run_picker("--list"))
+
+    def test_existing_sources(self):
+        claude = self.home / ".claude/projects/-fixture/claude-fixture.jsonl"
+        claude.parent.mkdir(parents=True)
+        claude.write_text('{"type":"ai-title","aiTitle":"Claude fixture"}\n')
+        opencode = self.home / ".local/share/opencode/opencode.db"
+        opencode.parent.mkdir(parents=True)
+        with sqlite3.connect(opencode) as db:
+            db.execute("create table session (id, directory, title, time_updated, agent, model)")
+            db.execute("insert into session values (?,?,?,?,?,?)",
+                       ("oc", str(self.home), "OpenCode fixture", 10000, "orchestrator",
+                        '{"providerID":"test","id":"fixture-model"}'))
+        cursor = self.home / ".cursor/chats/hash/chat/store.db"
+        cursor.parent.mkdir(parents=True)
+        with sqlite3.connect(cursor) as db:
+            db.execute("create table meta (key, value)")
+            db.execute("insert into meta values ('0',?)", (json.dumps(
+                {"agentId": "cursor-id", "name": "Cursor fixture", "createdAt": 10000}
+            ).encode().hex(),))
+        for title in ("Claude fixture", "OpenCode fixture", "Cursor fixture"):
+            self.assertIn(title, self.run_picker("--list"))
+        for title, command in (("Claude fixture", "claude --resume claude-fixture"),
+                               ("OpenCode fixture", "opencode --session oc"),
+                               ("Cursor fixture", "cursor --resume cursor-id --trust")):
+            self.assertIn(command, self.run_picker("--select", "1", title))
+
+    def test_empty_and_escaped_resume_fields(self):
+        path = self.pi(self.home / ".pi/agent/sessions")
+        for cwd in ("", str(self.home / "back\\slash"), str(self.home / "tab\tline\n")):
+            entries = [{"type": "session", "id": "pi-fixture", "cwd": cwd},
+                       {"type": "session_info", "name": "Pi fixture"},
+                       {"type": "model_change", "provider": "", "modelId": ""}]
+            path.write_text("\n".join(map(json.dumps, entries)))
+            output = self.run_picker("--select", "1", "Pi fixture")
+            # Execute only the printed command against a harmless stub to verify quoting.
+            stub = self.home / "bin/pi"
+            stub.write_text('#!/bin/sh\nprintf "%s\\n" "$PWD" "$@"\n')
+            stub.chmod(0o755)
+            target = Path(cwd) if cwd else self.home
+            target.mkdir(parents=True, exist_ok=True)
+            command = output.splitlines()[-1].strip()
+            result = subprocess.run([BASH, "-c", command], env=self.env,
+                                    capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout, f"{target}\n--session\n{path.resolve()}\n")
+        self.hermes(self.home / ".hermes")
+        with sqlite3.connect(self.home / ".hermes/state.db") as db:
+            db.execute("update sessions set cwd='', model='' where id='hermes-fixture'")
+        output = self.run_picker("--select", "1", "Hermes fixture")
+        self.assertIn("hermes --resume hermes-fixture", output)
+
+    def test_empty_metadata(self):
+        path = self.pi(self.home / ".pi/agent/sessions")
+        rows = path.read_text().splitlines()
+        header = json.loads(rows[0])
+        header["cwd"] = ""
+        rows[0] = json.dumps(header)
+        path.write_text("\n".join(rows))
+        output = self.run_picker("--select", "1", "Pi fixture")
+        self.assertIn("pi --session", output)
+        self.assertIn("session\\ with\\ spaces.jsonl", output)
+        self.hermes(self.home / ".hermes")
+        with sqlite3.connect(self.home / ".hermes/state.db") as db:
+            db.execute("update sessions set cwd='', model='' where id='hermes-fixture'")
+        output = self.run_picker("--select", "1", "Hermes fixture")
+        self.assertIn("hermes --resume hermes-fixture", output)
+
+    def test_pi_display_names(self):
+        self.env["COLUMNS"] = "400"
+        root = self.home / ".pi/agent/sessions"
+        root.mkdir(parents=True)
+        path = root / "titles.jsonl"
+
+        def message(role, content):
+            return {"type": "message", "message": {"role": role, "content": content}}
+
+        ignored = [message("assistant", "ASSISTANT_SENTINEL"),
+                   message("toolResult", "TOOL_SENTINEL"),
+                   {"type": "custom", "customType": "session-title",
+                    "data": {"title": "CUSTOM_SENTINEL"}},
+                   message("user", [{"type": "image", "data": "IMAGE_SENTINEL"}]),
+                   message("user", " \n\t ")]
+        cases = [
+            ([message("user", "Prompt fallback"),
+              {"type": "session_info", "name": "Old name"},
+              {"type": "session_info", "name": "  Explicit\n\tname  "}], "Explicit name"),
+            (ignored + [message("user", "  String\n\tprompt  "),
+                        message("user", "LATER_SENTINEL")], "String prompt"),
+            (ignored + [message("user", [{"type": "text", "text": "Array\n"},
+                                        {"type": "toolCall", "text": "BLOCK_SENTINEL"},
+                                        {"type": "text", "text": " prompt"},
+                                        {"type": "text", "text": 123}, None])], "Array prompt"),
+            ([{"type": "session_info", "name": "Old name"},
+              message("user", "Cleared name fallback"),
+              {"type": "session_info", "name": " \n "}], "Cleared name fallback"),
+            ([message("user", "Missing name fallback"),
+              {"type": "session_info", "name": "Old name"},
+              {"type": "session_info"}], "Missing name fallback"),
+            (ignored + [message("user", None), {"type": "message", "message": []}],
+             "(no messages)"),
+            ([message("user", "x" * 210)], "x" * 200),
+            ([{"type": "session_info", "name": "y" * 210}], "y" * 200),
+        ]
+        for entries, expected in cases:
+            with self.subTest(expected=expected):
+                header = {"type": "session", "id": "title-fixture", "cwd": str(self.home)}
+                # Bad lines before/between entries and a truncated final write are tolerated.
+                path.write_text(json.dumps(header) + '\nnot json\nnull\n42\n[]\n' +
+                                '\nmalformed\n'.join(map(json.dumps, entries)) +
+                                '\n{"incomplete":')
+                output = self.run_picker("--list")
+                self.assertIn(expected, output)
+                for sentinel in ("ASSISTANT_SENTINEL", "TOOL_SENTINEL", "CUSTOM_SENTINEL",
+                                 "IMAGE_SENTINEL", "BLOCK_SENTINEL", "LATER_SENTINEL", "Old name"):
+                    self.assertNotIn(sentinel, output)
+                if expected == "Explicit name":
+                    self.assertNotIn("Prompt fallback", output)
+                if expected.startswith(("x", "y")):
+                    self.assertNotIn(expected + expected[0], output)
+
+    def test_missing_sources(self):
+        self.assertIn("No sessions found", self.run_picker("--list"))
+
+
+if __name__ == "__main__":
+    unittest.main()

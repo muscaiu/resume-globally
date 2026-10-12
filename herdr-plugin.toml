@@ -6,7 +6,7 @@ platforms = ["macos", "linux"]
 
 [[panes]]
 id = "resume"
-title = "Resume"
+title = "Session Manager"
 placement = "popup"
 width = "80%"
 height = "80%"

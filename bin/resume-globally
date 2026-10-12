@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# List and resume recent sessions across Claude Code, Cursor, and OpenCode,
+# List and resume recent sessions across Claude Code, Cursor, OpenCode, Pi, and Hermes,
 # reading each harness's own on-disk session data directly (no hooks/plugins).
 set -uo pipefail
 
@@ -19,7 +19,8 @@ while [ $# -gt 0 ]; do
     *) filter="$1"; shift ;;
   esac
 done
-limit=44
+limit=2000       # safety ceiling on the total pool gathered/sorted/searchable
+default_view=44  # how many show when nothing is actively filtering
 flags_file="$HOME/.resume-globally-flags.json"
 
 file_mtime() {
@@ -66,29 +67,58 @@ tmp="$(mktemp "${TMPDIR:-/tmp}/resume-globally.XXXXXX")"
 tmp_claude="$(mktemp "${TMPDIR:-/tmp}/resume-globally-claude.XXXXXX")"
 tmp_opencode="$(mktemp "${TMPDIR:-/tmp}/resume-globally-opencode.XXXXXX")"
 tmp_cursor="$(mktemp "${TMPDIR:-/tmp}/resume-globally-cursor.XXXXXX")"
-trap 'rm -f "$tmp" "$tmp_claude" "$tmp_opencode" "$tmp_cursor"' EXIT
+tmp_pi="$(mktemp "${TMPDIR:-/tmp}/resume-globally-pi.XXXXXX")"
+tmp_hermes="$(mktemp "${TMPDIR:-/tmp}/resume-globally-hermes.XXXXXX")"
+cleanup_temp() { rm -f "$tmp" "$tmp.resolved" "$tmp_claude" "$tmp_opencode" "$tmp_cursor" "$tmp_pi" "$tmp_hermes"; }
+trap cleanup_temp EXIT
 
 if [ "$mode" != "select" ]; then
   printf 'Loading sessions...'
 fi
 
-# The three sources below are independent, so gather them in parallel — each
+# The five sources below are independent, so gather them in parallel — each
 # writes to its own temp file to avoid interleaved/corrupted lines from
 # concurrent appends to one file, then they're concatenated once all are done.
 
 # --- Claude Code: ~/.claude/projects/<cwd-with-dashes>/<session_id>.jsonl ---
-# Only the most recent files. Claude Code stores its own AI-generated session
-# title as a "type":"ai-title" entry (re-emitted as the conversation evolves —
-# same text shown in the pane's tab title), so prefer the latest one of those
-# over guessing from the raw first prompt; only fall back to the first ~30
-# lines' first real user message if a session is too new to have one yet.
+# Claude Code stores its own AI-generated session title as a "type":"ai-title"
+# entry (re-emitted as the conversation evolves — same text shown in the
+# pane's tab title), so prefer the latest one of those over guessing from the
+# raw first prompt; only fall back to the first ~30 lines' first real user
+# message if a session is too new to have one yet.
+#
+# Every session's row is cached (~/.resume-globally-cache.json), keyed by
+# session_id and the source file's mtime: a file whose mtime hasn't changed
+# since it was last cached is known unchanged, so its cached row is reused
+# outright instead of re-running grep/jq over the whole transcript again.
+# This is what makes it safe to scan the full history every run (below)
+# instead of just the most recent handful — an unbounded scan would
+# otherwise mean parsing every transcript, every time, which does not scale.
 (
+  cache_file="$HOME/.resume-globally-cache.json"
+  declare -A cache_mtime=() cache_row=()
+  if [ -f "$cache_file" ]; then
+    while IFS=$'\t' read -r sid mt rj; do
+      [ -n "$sid" ] || continue
+      cache_mtime["$sid"]="$mt"
+      cache_row["$sid"]="$rj"
+    done < <(jq -r 'to_entries[] | [.key, (.value.mtime|tostring), (.value.row|tojson)] | @tsv' "$cache_file" 2>/dev/null)
+  fi
+  declare -A updates=()  # session_id -> "<mtime>\x1f<row json>", staged for the cache write-back below
+
   while IFS= read -r f; do
     [ -f "$f" ] || continue
     session_id="$(basename "$f" .jsonl)"
+    mtime="$(file_mtime "$f")"
+
+    if [ "${cache_mtime[$session_id]:-}" = "$mtime" ] && [ -n "${cache_row[$session_id]:-}" ]; then
+      printf '%s\n' "${cache_row[$session_id]}" >>"$tmp_claude"
+      continue
+    fi
+
     dirname_enc="$(basename "$(dirname "$f")")"
     cwd="$(printf '%s' "$dirname_enc" | sed -e 's/^-/\//' -e 's/-/\//g')"
-    ts="$(file_mtime "$f")"
+    ts="$mtime"
 
     title="$(grep -F '"type":"ai-title"' "$f" 2>/dev/null | tail -1 | jq -r '.aiTitle // empty' 2>/dev/null)"
     if [ -z "$title" ]; then
@@ -122,14 +152,31 @@ fi
     orch=false
     grep -qF '🎭 ORCHESTRATOR' "$f" 2>/dev/null && orch=true
 
-    jq -nc --argjson ts "$ts" --arg harness claude --arg cwd "$cwd" --arg id "$session_id" \
+    row_json="$(jq -nc --argjson ts "$ts" --arg harness claude --arg cwd "$cwd" --arg id "$session_id" \
       --arg title "$title" --arg model "$model" --argjson orch "$orch" '
         {ts:$ts, harness:$harness, cwd:$cwd, session_id:$id,
          model:(if ($model|length)>0 then $model else null end),
          title:(if ($title|length)>0 then ($title|.[0:200]) else null end),
          orch:$orch}
-      ' 2>/dev/null >>"$tmp_claude"
-  done < <(ls -t "$HOME"/.claude/projects/*/*.jsonl 2>/dev/null | head -n 60)
+      ' 2>/dev/null)"
+    [ -n "$row_json" ] || continue
+    printf '%s\n' "$row_json" >>"$tmp_claude"
+    updates["$session_id"]="${mtime}"$'\x1f'"${row_json}"
+  done < <(ls -t "$HOME"/.claude/projects/*/*.jsonl 2>/dev/null | head -n 2000)
+
+  if [ "${#updates[@]}" -gt 0 ]; then
+    tmp_cache_new="$(mktemp "${TMPDIR:-/tmp}/resume-globally-cachenew.XXXXXX")"
+    for sid in "${!updates[@]}"; do
+      entry="${updates[$sid]}"
+      mt="${entry%%$'\x1f'*}"
+      rj="${entry#*$'\x1f'}"
+      jq -nc --arg sid "$sid" --argjson mt "$mt" --argjson row "$rj" '{($sid): {mtime:$mt, row:$row}}'
+    done >"$tmp_cache_new" 2>/dev/null
+    jq -sc 'reduce .[] as $o ({}; . + $o)' \
+      <(cat "$cache_file" 2>/dev/null) "$tmp_cache_new" \
+      >"$cache_file.tmp" 2>/dev/null && mv "$cache_file.tmp" "$cache_file"
+    rm -f "$tmp_cache_new"
+  fi
 ) &
 pid_claude=$!
 
@@ -147,7 +194,7 @@ pid_claude=$!
   if [ -f "$db" ]; then
     sqlite3 -json "$db" "
       select id, directory, title, time_updated, agent, model
-      from session order by time_updated desc limit 60;
+      from session order by time_updated desc limit 2000;
     " 2>/dev/null | jq -c '
       .[] | {ts:((.time_updated // 0)/1000|floor), harness:"opencode", cwd:(.directory // null),
              session_id:.id,
@@ -180,8 +227,68 @@ pid_opencode=$!
 ) &
 pid_cursor=$!
 
-wait "$pid_claude" "$pid_opencode" "$pid_cursor" 2>/dev/null
-cat "$tmp_claude" "$tmp_opencode" "$tmp_cursor" >"$tmp"
+# --- Pi: recursive JSONL storage; native names, then first user text as a title. ---
+(
+  pi_root="${PI_CODING_AGENT_SESSION_DIR:-${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/sessions}"
+  pi_root="$(cd "$pi_root" 2>/dev/null && pwd -P)" || exit 0
+  while IFS= read -r -d '' f; do
+    mtime="$(stat -f %m "$f" 2>/dev/null)" || mtime="$(stat -c %Y "$f" 2>/dev/null)" || mtime=0
+    # Parse each line separately so an interrupted final write does not hide a session.
+    jq -Rnc --arg file "$f" --argjson ts "$mtime" '
+      def title_text:
+        if type == "string" then
+          gsub("[\u0000-\u001f\u007f]"; " ") | gsub("\\s+"; " ") | gsub("^ +| +$"; "")
+        else "" end;
+      def user_text:
+        if .type == "message" and (.message | type) == "object" and .message.role == "user" then
+          .message.content
+          | if type == "string" then .
+            elif type == "array" then
+              map(select(type == "object") | select(.type == "text" and (.text | type) == "string") | .text) | join(" ")
+            else "" end
+          | title_text
+        else "" end;
+      reduce (inputs | fromjson? | select(type == "object")) as $e
+        ({ts:$ts, harness:"pi", session_file:$file, orch:false};
+         if $e.type == "session" then .session_id = $e.id | .cwd = $e.cwd
+         elif $e.type == "session_info" then .title = ($e.name | title_text)
+         elif $e.type == "message" and (.first_user // "") == "" then
+           .first_user = ($e | user_text)
+         elif $e.type == "model_change" and ($e.provider | type) == "string" and ($e.modelId | type) == "string" then
+           .model = ($e.provider + "/" + $e.modelId)
+         else . end)
+      | select((.session_id | type) == "string" and (.session_id | length) > 0)
+      | .cwd = (if (.cwd // "") == "" then null else .cwd end)
+      | .title = (if (.title // "") != "" then .title
+                  elif (.first_user // "") != "" then .first_user else "(no messages)" end | .[0:200])
+      | del(.first_user)
+    ' "$f" 2>/dev/null >>"$tmp_pi"
+  done < <(find "$pi_root" -type f -name '*.jsonl' -print0 2>/dev/null)
+) &
+pid_pi=$!
+
+# --- Hermes: read-only connection includes committed WAL data (not immutable). ---
+(
+  db="${HERMES_HOME:-$HOME/.hermes}/state.db"
+  if [ -f "$db" ]; then
+    sqlite3 -readonly -json "$db" "
+      select id, cwd, title, model, coalesce(last_activity_at, started_at) as ts
+      from sessions
+      where source in ('cli', 'oneshot', 'tui')
+        and coalesce(hidden, 0) = 0 and coalesce(archived, 0) = 0
+      order by ts desc limit 2000;
+    " 2>/dev/null | jq -c '
+      .[] | {ts:(.ts // 0 | floor), harness:"hermes", cwd:(if (.cwd // "") == "" then null else .cwd end),
+             session_id:.id, model:(if (.model // "") == "" then null else .model end), orch:false,
+             title:(if (.title // "" | gsub("^\\s+|\\s+$"; "") | length) > 0
+                    then .title[0:200] else "(untitled Hermes session) " + .id end)}
+    ' >>"$tmp_hermes" 2>/dev/null
+  fi
+) &
+pid_hermes=$!
+
+wait "$pid_claude" "$pid_opencode" "$pid_cursor" "$pid_pi" "$pid_hermes" 2>/dev/null
+cat "$tmp_claude" "$tmp_opencode" "$tmp_cursor" "$tmp_pi" "$tmp_hermes" >"$tmp"
 
 # Cursor's chat-storage folders are named md5(absolute workspace path) — that can't
 # be reversed on its own, but Claude/OpenCode already give us real cwds, so build a
@@ -226,6 +333,8 @@ C_DIM=$'\033[2m'
 C_CLAUDE=$'\033[38;5;209m'
 C_CURSOR=$'\033[38;5;75m'
 C_OPENCODE=$'\033[38;5;114m'
+C_PI=$'\033[38;5;183m'
+C_HERMES=$'\033[38;5;220m'
 C_DATE=$'\033[38;5;245m'
 C_MODEL=$'\033[38;5;250m'
 C_CWD=$'\033[38;5;244m'
@@ -261,6 +370,7 @@ title_w=$((width - idx_w - harness_w - date_w - model_w - cwd_w - 6))
 
 today_str="$(date +%Y-%m-%d)"
 yesterday_str="$(date -v-1d +%Y-%m-%d 2>/dev/null || date -d yesterday +%Y-%m-%d 2>/dev/null)"
+now_epoch="$(date +%s)"  # hoisted out of the row loop below -- was re-forked per row
 
 trunc() { # $1=text $2=width
   local t="$1" w="$2"
@@ -288,23 +398,28 @@ if [ -f "$flags_file" ]; then
   done < <(jq -r 'to_entries[] | "\(.key)\t\(.value)"' "$flags_file" 2>/dev/null)
 fi
 
-declare -a harnesses cwds ids models titles plains coloreds flagged haystacks
+declare -a harnesses cwds ids models titles plains coloreds flagged haystacks session_files
 i=0
-while IFS=$'\t' read -r ts harness cwd id model title orch; do
-  day_ts="$(date_from_ts "$ts" +%Y-%m-%d || echo "")"
+while IFS=$'\t' read -r ts harness cwd id model title orch session_file; do
+  # bash's printf %(fmt)T is a builtin strftime -- no subprocess fork, unlike
+  # `date -r`. With the pool now able to hold thousands of rows (see `limit`
+  # above), forking a `date` process per row per field would dominate this
+  # loop's runtime; this keeps it to pure bash regardless of row count.
+  printf -v day_ts '%(%Y-%m-%d)T' "$ts" 2>/dev/null || day_ts=""
   if [ "$day_ts" = "$today_str" ]; then
-    when="$(date_from_ts "$ts" "+%H:%M" || echo "?")"
+    printf -v when '%(%H:%M)T' "$ts" 2>/dev/null || when="?"
   elif [ "$day_ts" = "$yesterday_str" ]; then
-    when="Yday $(date_from_ts "$ts" "+%H:%M" || echo "?")"
-  elif [ -n "$day_ts" ] && [ $(( $(date +%s) - ts )) -lt 604800 ]; then
-    when="$(date_from_ts "$ts" "+%a %H:%M" || echo "?")"
+    printf -v _hm '%(%H:%M)T' "$ts" 2>/dev/null || _hm="?"
+    when="Yday $_hm"
+  elif [ -n "$day_ts" ] && [ $(( now_epoch - ts )) -lt 604800 ]; then
+    printf -v when '%(%a %H:%M)T' "$ts" 2>/dev/null || when="?"
   else
-    when="$(date_from_ts "$ts" "+%b %d" || echo "?")"
+    printf -v when '%(%b %d)T' "$ts" 2>/dev/null || when="?"
   fi
 
   short_cwd="?"
   if [ "$cwd" != "(unknown cwd)" ] && [ -n "$cwd" ]; then
-    short_cwd="$([ "$cwd" = "$HOME" ] && echo "~" || basename "$cwd")"
+    if [ "$cwd" = "$HOME" ]; then short_cwd="~"; else short_cwd="${cwd##*/}"; fi
   fi
 
   model_disp="$(trunc "${model:-?}" "$model_w")"
@@ -315,10 +430,16 @@ while IFS=$'\t' read -r ts harness cwd id model title orch; do
     claude)   hc="$C_CLAUDE" ;;
     cursor)   hc="$C_CURSOR" ;;
     opencode) hc="$C_OPENCODE" ;;
+    pi)       hc="$C_PI" ;;
+    hermes)   hc="$C_HERMES" ;;
     *)        hc="$C_RESET" ;;
   esac
 
-  harnesses[i]="$harness"; cwds[i]="$cwd"; ids[i]="$id"; models[i]="$model"; titles[i]="$title"
+  # Decode TSV escaping for the launch cwd as well as the transcript path.
+  printf -v launch_cwd '%b' "$cwd"
+  harnesses[i]="$harness"; cwds[i]="$launch_cwd"; ids[i]="$id"; models[i]="$model"; titles[i]="$title"
+  # @tsv escapes backslashes/tabs/newlines; undo those for the exact resume path.
+  printf -v 'session_files[i]' '%b' "$session_file"
   # Precomputed once per row (bash's ${x,,} lowercasing is a builtin, no fork)
   # so live search on every keystroke never has to spawn a subprocess.
   haystacks[i]="${harness,,} ${model,,} ${cwd,,} ${title,,}"
@@ -332,7 +453,7 @@ while IFS=$'\t' read -r ts harness cwd id model title orch; do
     # signal (Cursor: message content is encrypted; old/edge-case Claude or
     # OpenCode sessions the checks above might miss) -- title text is a
     # weaker heuristic but better than nothing.
-    case "$(printf '%s' "$title" | tr '[:upper:]' '[:lower:]')" in
+    case "${title,,}" in
       *orchestrator*) flagged[i]=1 ;;
       *) flagged[i]=0 ;;
     esac
@@ -351,7 +472,9 @@ while IFS=$'\t' read -r ts harness cwd id model title orch; do
   plains[i]="$plain"
   coloreds[i]="$colored"
 
-  if [ "$mode" = "list" ]; then
+  # With no CLI filter there's no live search box to fall back on for narrowing,
+  # so --list keeps showing just the default view (a search term un-caps it).
+  if [ "$mode" = "list" ] && { [ -n "$filter" ] || [ "$i" -lt "$default_view" ]; }; then
     if [ "${flagged[i]:-0}" = "1" ]; then
       printf '%s● %s%s\n' "$C_FLAG" "$C_RESET" "$colored"
     else
@@ -360,7 +483,8 @@ while IFS=$'\t' read -r ts harness cwd id model title orch; do
   fi
   i=$((i + 1))
 done < <(printf '%s' "$sorted" | jq -r '.[] |
-  [.ts, .harness, (.cwd // "(unknown cwd)"), .session_id, (.model // "?"), (.title // "(untitled)"), (.orch // false)]
+  def nonempty($fallback): if . == null or . == "" then $fallback else . end;
+  [.ts, .harness, (.cwd | nonempty("(unknown cwd)")), .session_id, (.model | nonempty("?")), (.title | nonempty("(untitled)")), (.orch // false), (.session_file | nonempty("-"))]
   | @tsv' 2>/dev/null)
 
 if [ "$mode" = "list" ]; then
@@ -418,7 +542,7 @@ else
   [ "$visible_rows" -le "$count" ] || visible_rows=$count
 
   cleanup() { printf '\033[?25h\033[?1049l'; }
-  trap cleanup EXIT
+  trap 'cleanup; cleanup_temp' EXIT
   # Ctrl-C is caught by the terminal driver as SIGINT before `read` ever sees it
   # as a byte, so it can't be handled as a normal keystroke below; trap it here
   # instead so it still restores the terminal (exits alt screen) instead of
@@ -435,20 +559,27 @@ else
     else
       view_start=0
     fi
-    printf '\033[H'  # cursor to top-left, absolute
-    printf '\033[2K'
+    # Build the whole frame in one string and print it with a single printf
+    # (one write() to the pty) instead of ~20+ separate printf calls. Each
+    # separate call is its own write, and herdr's own rendering of this pane
+    # -- a layer between this script and the real terminal -- may repaint as
+    # each chunk arrives rather than waiting for a quiet moment, which reads
+    # as flashing under rapid redraws (e.g. touchpad scroll translated into a
+    # flood of arrow-key events). One write gives it one thing to render.
+    local j orig row_end=$((view_start + visible_rows - 1)) row_bg sel_line buf
+    buf=$'\033[H\033[2K'
     if [ "$focus" = "search" ]; then
-      printf '%s Search: %s%s %s(%d/%d)%s\r\n' "$SEL_ON" "$query" "$SEL_ON" "$C_DIM" "$vcount" "$count" "$C_RESET"
+      buf+="$SEL_ON Search: $query$SEL_ON $C_DIM($vcount/$count)$C_RESET"
     else
-      printf '%s Search: %s  (%d/%d)%s\r\n' "$C_DIM" "$query" "$vcount" "$count" "$C_RESET"
+      buf+="$C_DIM Search: $query  ($vcount/$count)$C_RESET"
     fi
+    buf+=$'\r\n'
     # Always print exactly $visible_rows rows (padding with blanks) so a redraw
     # after the list shrinks (filtering) fully overwrites the previous longer one.
-    local j orig row_end=$((view_start + visible_rows - 1)) row_bg sel_line
     row_bg="$BG_SEL"
     [ "$focus" = "list" ] || row_bg="$BG_SEL_DIM"
     for ((j = view_start; j <= row_end; j++)); do
-      printf '\033[2K'
+      buf+=$'\033[2K'
       if [ "$j" -lt "$vcount" ]; then
         orig=${visible[j]}
         if [ "${flagged[orig]:-0}" = "1" ]; then
@@ -461,21 +592,20 @@ else
           # own colored text so the highlight band survives underneath each
           # column's individual color instead of being wiped out by it.
           sel_line="${coloreds[$orig]//$C_RESET/$C_RESET$row_bg}"
-          printf '%s %s%s%s\r\n' "$mark" "$row_bg" "$sel_line" "$C_RESET"
+          buf+="$mark $row_bg$sel_line$C_RESET"
         else
-          printf '%s %s\r\n' "$mark" "${coloreds[$orig]}"
+          buf+="$mark ${coloreds[$orig]}"
         fi
-      else
-        printf '\r\n'
       fi
+      buf+=$'\r\n'
     done
     # No trailing \r\n on this last line: if the total header+rows+footer line
     # count exactly fills the terminal height, one more linefeed here would
     # push the cursor past the last row and scroll the whole alt-screen up by
     # one line -- shoving the header (printed first) off the top while this
     # footer (printed last) stays put, making the search box appear to vanish.
-    printf '\033[2K%s↑↓ move   tab switch search/list   space flag (in list)   enter resume   esc clear/quit   %s●%s orchestrator-related%s' \
-      "$C_DIM" "$C_FLAG" "$C_DIM" "$C_RESET"
+    buf+=$'\033[2K'"${C_DIM}↑↓ move   tab switch search/list   space flag (in list)   enter resume   esc clear/quit   ${C_FLAG}●${C_DIM} orchestrator-related${C_RESET}"
+    printf '%s' "$buf"
   }
   redraw
   # A lone Escape and an arrow key both start with the same byte, so a short
@@ -505,8 +635,8 @@ else
   while :; do
     next_key
     case "$key" in
-      $'\033[A') [ "$vcount" -gt 0 ] && sel=$(( (sel - 1 + vcount) % vcount )); redraw ;;
-      $'\033[B') [ "$vcount" -gt 0 ] && sel=$(( (sel + 1) % vcount )); redraw ;;
+      $'\033[A') [ "$vcount" -gt 0 ] && [ "$sel" -gt 0 ] && sel=$((sel - 1)); redraw ;;
+      $'\033[B') [ "$vcount" -gt 0 ] && [ "$sel" -lt $((vcount - 1)) ] && sel=$((sel + 1)); redraw ;;
       $'\t')  # jump between the search box and the list
         [ "$focus" = "search" ] && focus="list" || focus="search"
         redraw ;;
@@ -538,7 +668,7 @@ else
     esac
   done
   cleanup
-  trap - EXIT
+  trap cleanup_temp EXIT
   [ "$quit" -eq 1 ] || [ "$vcount" -eq 0 ] && exit 0
   idx=${visible[sel]}
 fi
@@ -559,6 +689,8 @@ case "$harness" in
   claude)   kind=claude;   resume_args=(--resume "$session_id") ;;
   cursor)   kind=cursor;   resume_args=(--resume "$session_id" --trust) ;;
   opencode) kind=opencode; resume_args=(--session "$session_id") ;;
+  pi)       kind=pi;       resume_args=(--session "${session_files[$idx]}") ;;
+  hermes)   kind=hermes;   resume_args=(--resume "$session_id") ;;
   *) echo "Unknown harness: $harness"; pause_and_exit 1 ;;
 esac
 
@@ -572,7 +704,9 @@ fi
 
 if [ -z "$target_pane" ]; then
   echo "Not inside a herdr pane. Run this yourself:"
-  echo "  cd \"$cwd\" && $kind ${resume_args[*]}"
+  printf '  cd %q && %q' "$cwd" "$kind"
+  printf ' %q' "${resume_args[@]}"
+  printf '\n'
   pause_and_exit 0
 fi
 

@@ -4,6 +4,22 @@ All notable changes to this plugin are documented here. Versioning follows
 [SemVer](https://semver.org): MAJOR.MINOR.PATCH — MINOR for new capabilities,
 PATCH for fixes to existing behavior.
 
+## Unreleased
+
+### Added
+- Pi and Hermes discovery alongside the existing three harnesses, gathered in
+  parallel with distinct picker colors and correct direct resume arguments.
+- Pi recursive JSONL metadata discovery, config/session-directory environment
+  overrides, and ID-based titles for unnamed sessions.
+- Hermes read-only SQLite/WAL discovery, `HERMES_HOME` support, CLI/oneshot/TUI
+  filtering, hidden/archive exclusion, and unnamed-session fallbacks.
+- Isolated discovery/resume regression tests for all five harnesses; no real
+  agents are launched.
+
+### Fixed
+- Picker terminal cleanup now also removes discovery temporary files on exit,
+  including cancellation; manual resume instructions shell-quote arguments.
+
 ## 0.3.1
 
 ### Added
