@@ -4,7 +4,7 @@ All notable changes to this plugin are documented here. Versioning follows
 [SemVer](https://semver.org): MAJOR.MINOR.PATCH — MINOR for new capabilities,
 PATCH for fixes to existing behavior.
 
-## Unreleased
+## 0.4.0
 
 ### Added
 - Pi and Hermes discovery alongside the existing three harnesses, gathered in
@@ -19,6 +19,10 @@ PATCH for fixes to existing behavior.
 ### Fixed
 - Picker terminal cleanup now also removes discovery temporary files on exit,
   including cancellation; manual resume instructions shell-quote arguments.
+
+### Docs
+- README notes that existing installs update with
+  `herdr plugin update resume-globally` (Herdr 0.9.4+).
 
 ## 0.3.1
 
