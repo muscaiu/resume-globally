@@ -10,6 +10,8 @@ A [herdr](https://herdr.dev) plugin that lists and resumes recent sessions acros
 herdr plugin install muscaiu/resume-globally
 ```
 
+Existing installs update with `herdr plugin update resume-globally` (Herdr 0.9.4+).
+
 ## Bind a key
 
 Add to `~/.config/herdr/config.toml`:
