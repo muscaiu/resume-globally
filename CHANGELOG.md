@@ -4,6 +4,25 @@ All notable changes to this plugin are documented here. Versioning follows
 [SemVer](https://semver.org): MAJOR.MINOR.PATCH — MINOR for new capabilities,
 PATCH for fixes to existing behavior.
 
+## 0.4.1
+
+### Fixed
+- **Claude Code sessions could show and resume in the wrong folder.** The
+  folder was guessed from the encoded `~/.claude/projects` directory name,
+  which is lossy: `my-app` became `my/app`, and any
+  path containing `-` or `.` was affected. Now reads the `cwd` recorded in the
+  transcript, picking the one that matches the project directory when a session
+  changed folders. Rows cached by earlier versions are corrected on first run.
+- **The picker could come up empty ("No sessions found") from its second run
+  on.** A Claude title containing a double quote or backslash was corrupted
+  when read back from the cache, which discarded every harness's sessions, not
+  just that one.
+- **OpenCode 2.x sessions were missing.** 2.x stores them in a new `session_v2`
+  table; the plugin only read the 1.x `session` table. Now reads whichever
+  exist, lists a session found in both only once, and leaves out old rows that
+  were since deleted in 2.x. 1.x databases work as before. Based on the OpenCode
+  2.5.1 source and synthetic databases, not yet tested against a live 2.x install.
+
 ## 0.4.0
 
 ### Added

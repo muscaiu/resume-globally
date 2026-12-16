@@ -94,15 +94,41 @@ fi
 # This is what makes it safe to scan the full history every run (below)
 # instead of just the most recent handful — an unbounded scan would
 # otherwise mean parsing every transcript, every time, which does not scale.
+# Entries carry a version: those written before v2 hold a guessed cwd, so only
+# that field is re-read for them once, without re-parsing the rest.
+
+claude_cwd() { # $1=transcript $2=encoded project directory name
+  # The directory name is the launch cwd with every non-alphanumeric replaced by
+  # "-", which can't be reversed, so use the recorded cwd. A session that changed
+  # directory records several; `claude --resume` looks sessions up by project
+  # directory, so take the one that encodes to this directory's name, else the
+  # first recorded. jq stops at the match instead of reading the whole file.
+  local cwd
+  cwd="$(grep -aF '"cwd"' "$1" 2>/dev/null | jq -Rnr --arg dir "$2" '
+      label $done
+      | foreach ((inputs | fromjson? | objects | .cwd | strings | select(length > 0)), null) as $c ({};
+          if $c == null then .out = .first
+          elif ($c | gsub("[^a-zA-Z0-9]"; "-")) == $dir then .out = $c
+          else .first //= $c end)
+      | select(.out) | .out, break $done
+    ' 2>/dev/null)"
+  [ -n "$cwd" ] || cwd="$(printf '%s' "$2" | sed -e 's/^-/\//' -e 's/-/\//g')"
+  printf '%s' "$cwd"
+}
+
 (
   cache_file="$HOME/.resume-globally-cache.json"
-  declare -A cache_mtime=() cache_row=()
+  cache_version=2
+  declare -A cache_mtime=() cache_row=() cache_ver=()
   if [ -f "$cache_file" ]; then
-    while IFS=$'\t' read -r sid mt rj; do
+    # Not @tsv: it would double the backslashes inside the row JSON (tojson
+    # already escapes tabs and newlines), corrupting any title with a quote.
+    while IFS=$'\t' read -r sid mt ver rj; do
       [ -n "$sid" ] || continue
       cache_mtime["$sid"]="$mt"
+      cache_ver["$sid"]="$ver"
       cache_row["$sid"]="$rj"
-    done < <(jq -r 'to_entries[] | [.key, (.value.mtime|tostring), (.value.row|tojson)] | @tsv' "$cache_file" 2>/dev/null)
+    done < <(jq -r 'to_entries[] | "\(.key)\t\(.value.mtime)\t\(.value.v // 1)\t\(.value.row|tojson)"' "$cache_file" 2>/dev/null)
   fi
   declare -A updates=()  # session_id -> "<mtime>\x1f<row json>", staged for the cache write-back below
 
@@ -111,13 +137,22 @@ fi
     session_id="$(basename "$f" .jsonl)"
     mtime="$(file_mtime "$f")"
 
-    if [ "${cache_mtime[$session_id]:-}" = "$mtime" ] && [ -n "${cache_row[$session_id]:-}" ]; then
-      printf '%s\n' "${cache_row[$session_id]}" >>"$tmp_claude"
+    cached=""
+    [ "${cache_mtime[$session_id]:-}" = "$mtime" ] && cached="${cache_row[$session_id]:-}"
+    if [ -n "$cached" ] && [ "${cache_ver[$session_id]}" = "$cache_version" ]; then
+      printf '%s\n' "$cached" >>"$tmp_claude"
       continue
     fi
 
-    dirname_enc="$(basename "$(dirname "$f")")"
-    cwd="$(printf '%s' "$dirname_enc" | sed -e 's/^-/\//' -e 's/-/\//g')"
+    cwd="$(claude_cwd "$f" "$(basename "$(dirname "$f")")")"
+    if [ -n "$cached" ]; then
+      row_json="$(jq -c --arg cwd "$cwd" '.cwd = $cwd' <<<"$cached" 2>/dev/null)"
+      if [ -n "$row_json" ]; then
+        printf '%s\n' "$row_json" >>"$tmp_claude"
+        updates["$session_id"]="${mtime}"$'\x1f'"${row_json}"
+        continue
+      fi
+    fi
     ts="$mtime"
 
     title="$(grep -F '"type":"ai-title"' "$f" 2>/dev/null | tail -1 | jq -r '.aiTitle // empty' 2>/dev/null)"
@@ -170,7 +205,8 @@ fi
       entry="${updates[$sid]}"
       mt="${entry%%$'\x1f'*}"
       rj="${entry#*$'\x1f'}"
-      jq -nc --arg sid "$sid" --argjson mt "$mt" --argjson row "$rj" '{($sid): {mtime:$mt, row:$row}}'
+      jq -nc --arg sid "$sid" --argjson mt "$mt" --argjson row "$rj" --argjson v "$cache_version" \
+        '{($sid): {mtime:$mt, v:$v, row:$row}}'
     done >"$tmp_cache_new" 2>/dev/null
     jq -sc 'reduce .[] as $o ({}; . + $o)' \
       <(cat "$cache_file" 2>/dev/null) "$tmp_cache_new" \
@@ -189,12 +225,32 @@ pid_claude=$!
 # conveniently also has `agent`/`model` columns directly on each row, so this
 # also replaces the old separate slow/flaky `opencode export`-based model and
 # orchestrator-detection lookups below with data that's already right here.
+#
+# OpenCode 1.x keeps sessions in `session`; 2.x writes only to `session_v2` in
+# the same file. On upgrade, 2.x copies the old rows over in the background and
+# leaves the originals behind, so prefer `session_v2` and add only the ids it
+# lacks. Once that copy is recorded as completed (in `kv`), an older row missing
+# from `session_v2` was deleted in 2.x, so leave it out.
 (
   db="$HOME/.local/share/opencode/opencode.db"
   if [ -f "$db" ]; then
+    tables=" $(sqlite3 "$db" "select name from sqlite_master where type = 'table' and name in ('session', 'session_v2', 'kv');" 2>/dev/null | tr '\n' ' ')"
+    v1="select id, directory, title, time_updated, agent, model from session"
+    # 2.x stores no title until it has generated one; label it as OpenCode does.
+    v2="select id, directory, coalesce(nullif(trim(title), ''), 'Untitled session') as title, time_updated, agent, model from session_v2"
+    case "$tables" in
+      *" session_v2 "*)
+        sessions="$v2"
+        if [[ "$tables" == *" session "* ]]; then
+          sessions+=" union all $v1 where id not in (select id from session_v2)"
+          [[ "$tables" == *" kv "* ]] && sessions+=" and time_created > coalesce((
+            select time_updated from kv
+            where key = 'migration.v1-v2' and value like '%\"completed\"%'), -1)"
+        fi ;;
+      *) sessions="$v1" ;;
+    esac
     sqlite3 -json "$db" "
-      select id, directory, title, time_updated, agent, model
-      from session order by time_updated desc limit 2000;
+      select * from ($sessions) order by time_updated desc limit 2000;
     " 2>/dev/null | jq -c '
       .[] | {ts:((.time_updated // 0)/1000|floor), harness:"opencode", cwd:(.directory // null),
              session_id:.id,
