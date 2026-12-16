@@ -128,6 +128,118 @@ class DiscoveryTests(unittest.TestCase):
                                ("Cursor fixture", "cursor --resume cursor-id --trust")):
             self.assertIn(command, self.run_picker("--select", "1", title))
 
+    def claude(self, launch_cwd, sid, title, cwds):
+        """Write a transcript under the directory Claude Code derives from launch_cwd."""
+        path = (self.home / ".claude/projects" / re.sub(r"[^a-zA-Z0-9]", "-", launch_cwd)
+                / f"{sid}.jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        entries = [{"type": "ai-title", "aiTitle": title}]
+        entries += [{"type": "attachment", "cwd": cwd} for cwd in cwds]
+        # Compact like real transcripts, with a truncated final write.
+        path.write_text("\n".join(json.dumps(e, separators=(",", ":")) for e in entries)
+                        + '\n{"cwd":"/incomplete')
+        return path
+
+    def resume_cwd(self, title):
+        """The folder a session would resume in, from the debug log's last selection."""
+        self.run_picker("--select", "1", title)
+        log = (self.home / ".resume-globally-debug.log").read_text()
+        return re.findall(r"^selected idx=.* cwd=(.*)$", log, re.M)[-1]
+
+    def test_claude_recorded_cwd(self):
+        root = "/synthetic/my-app.example_v2"
+        cases = [
+            ("Hyphen and dot", root, [root], root),
+            ("Moved later", root, [root, root + "/sub-dir", "/elsewhere"], root),
+            ("Match is not first", root, ["/elsewhere", root + "/sub-dir", root], root),
+            ("Nothing matches", root, ["/first-dir", "/second-dir"], "/first-dir"),
+            ("No cwd", "/synthetic/plain", [], "/synthetic/plain"),
+            ("Unusable cwd", "/synthetic/plain", [None, "", 7], "/synthetic/plain"),
+        ]
+        for i, (title, launch, cwds, _) in enumerate(cases):
+            self.claude(launch, f"claude-{i}", title, cwds)
+        for _ in range(2):  # Second pass reads the rows back from the cache.
+            for title, _, _, expected in cases:
+                with self.subTest(title=title):
+                    self.assertEqual(self.resume_cwd(title), expected)
+
+    def test_claude_cache(self):
+        cwd = "/synthetic/my-app"
+        path = self.claude(cwd, "claude-cached", 'Say "hi" \\ there', [cwd])
+        self.assertIn('Say "hi"', self.run_picker("--list"))
+        self.assertIn('Say "hi"', self.run_picker("--list"))  # From the cache.
+        # Entries from 0.4.0 have no version and a guessed cwd: only that is refreshed.
+        cache = self.home / ".resume-globally-cache.json"
+        data = json.loads(cache.read_text())
+        entry = data["claude-cached"]
+        self.assertEqual(entry["row"]["cwd"], cwd)
+        del entry["v"]
+        entry["row"].update(cwd="/synthetic/my/app", title="Old cached title")
+        cache.write_text(json.dumps(data))
+        self.assertEqual(self.resume_cwd("Old cached title"), cwd)
+        self.assertEqual(json.loads(cache.read_text())["claude-cached"]["row"]["cwd"], cwd)
+        # A changed transcript is still parsed again in full.
+        os.utime(path, (1, 1))
+        self.assertNotIn("Old cached title", self.run_picker("--list"))
+
+    def opencode(self, **tables):
+        path = self.home / ".local/share/opencode/opencode.db"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.unlink(missing_ok=True)
+        with sqlite3.connect(path) as db:
+            for table, rows in tables.items():
+                # Columns used here, as declared by OpenCode 1.x and 2.5.1.
+                title = "text" if table == "session_v2" else "text not null"
+                db.execute(f"create table {table} (id text primary key, directory text not null, "
+                           f"title {title}, agent text, model text, "
+                           "time_created integer not null, time_updated integer not null)")
+                db.executemany(f"insert into {table} values (?,?,?,?,?,?,?)", [
+                    (sid, "/synthetic/open-code", name, "build",
+                     '{"id":"fixture-model","providerID":"test","variant":"default"}',
+                     created, created) for sid, name, created in rows])
+        db.close()
+        return path
+
+    def test_opencode_old_table_only(self):
+        self.opencode(session=[("ses_old", "Old only", 1000)])
+        output = self.run_picker("--list")
+        self.assertIn("Old only", output)
+        self.assertIn("test/fixture-model", output)
+
+    def test_opencode_new_table_only(self):
+        self.opencode(session_v2=[("ses_new", "New only", 1000), ("ses_blank", None, 2000)])
+        output = self.run_picker("--list")
+        self.assertIn("Untitled session", output)
+        self.assertIn("test/fixture-model", output)
+        self.assertEqual(self.resume_cwd("New only"), "/synthetic/open-code")
+        self.assertIn("opencode --session ses_new", self.run_picker("--select", "1", "New only"))
+
+    def test_opencode_both_tables(self):
+        path = self.opencode(
+            session=[("ses_both", "Stale copy", 1000), ("ses_old", "Not in new", 2000),
+                     ("ses_later", "Made by 1.x later", 9000)],
+            session_v2=[("ses_both", "Migrated copy", 1000), ("ses_new", "New row", 3000)])
+        output = self.run_picker("--list")
+        for title in ("Migrated copy", "Not in new", "Made by 1.x later", "New row"):
+            self.assertEqual(output.count(title), 1, title)
+        self.assertNotIn("Stale copy", output)
+
+        def migration(value):
+            with sqlite3.connect(path) as db:
+                db.execute("create table if not exists kv (key text primary key, "
+                           "value text not null, time_updated integer not null)")
+                db.execute("insert or replace into kv values ('migration.v1-v2',?,5000)", (value,))
+            db.close()
+
+        migration('{"phase":"sessions","cursor":"ses_old"}')
+        self.assertIn("Not in new", self.run_picker("--list"))
+        # After the copy completes, a row missing from session_v2 was deleted in 2.x.
+        migration('{"phase":"completed"}')
+        output = self.run_picker("--list")
+        self.assertNotIn("Not in new", output)
+        for title in ("Migrated copy", "Made by 1.x later", "New row"):
+            self.assertEqual(output.count(title), 1, title)
+
     def test_empty_and_escaped_resume_fields(self):
         path = self.pi(self.home / ".pi/agent/sessions")
         for cwd in ("", str(self.home / "back\\slash"), str(self.home / "tab\tline\n")):
