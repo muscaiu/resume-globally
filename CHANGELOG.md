@@ -4,6 +4,22 @@ All notable changes to this plugin are documented here. Versioning follows
 [SemVer](https://semver.org): MAJOR.MINOR.PATCH — MINOR for new capabilities,
 PATCH for fixes to existing behavior.
 
+## 0.5.0
+
+### Added
+- Codex CLI discovery alongside the existing five harnesses, gathered in
+  parallel with its own picker color and direct `codex resume <id>` resume
+  support via `herdr --kind codex`.
+- Read-only SQLite/WAL discovery of `$CODEX_HOME/state_*.sqlite` (defaulting to
+  `~/.codex`) matched by filename pattern rather than a hard-coded schema
+  version, preferring user-assigned `name`, then `title`, then
+  `first_user_message`, then an ID fallback, sorted by last activity.
+- Excludes archived, subagent, and non-interactive Codex sessions, and skips
+  Codex quietly when the database is missing or unreadable.
+- Isolated SQLite/WAL fixture tests covering Codex title order, session
+  filtering, `CODEX_HOME`, filename-pattern matching, missing/unreadable
+  databases, and resume arguments.
+
 ## 0.4.2
 
 ### Fixed

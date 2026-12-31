@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import time
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "bin/resume-globally"
@@ -21,7 +22,7 @@ class DiscoveryTests(unittest.TestCase):
         self.env = {**os.environ, "HOME": str(self.home), "COLUMNS": "240",
                     "TMPDIR": str(self.home)}
         for key in ("PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "HERMES_HOME",
-                    "HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID"):
+                    "CODEX_HOME", "HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID"):
             self.env.pop(key, None)
         # Never contact a real herdr server, much less launch a real agent.
         bindir = self.home / "bin"
@@ -396,6 +397,189 @@ class DiscoveryTests(unittest.TestCase):
 
     def test_missing_sources(self):
         self.assertIn("No sessions found", self.run_picker("--list"))
+
+    def codex(self, root, filename="state_5.sqlite", rows=None, wal=True):
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / filename
+        db = sqlite3.connect(path)
+        self.addCleanup(db.close)
+        if wal:
+            db.execute("pragma journal_mode=wal")
+            db.execute("pragma wal_autocheckpoint=0")
+        db.execute(
+            "create table threads ("
+            "id text primary key, cwd text, title text, name text, "
+            "first_user_message text, created_at_ms integer, updated_at_ms integer, "
+            "recency_at_ms integer, archived integer, model text, source text, "
+            "thread_source text, agent_role text)"
+        )
+        if rows is None:
+            rows = [
+                ("codex-named", str(self.home / "proj-a"), "Ignored title", "  Codex\n\tnamed  ",
+                 "Ignored prompt", 1000, 2000, 5000000, 0, "gpt-5.4", "cli", "user", None),
+                ("codex-titled", str(self.home / "proj-b"), "  Codex\n  titled  ", " \n\t ",
+                 "Ignored prompt", 1000, 2000, 4000000, 0, "gpt-5.4", "vscode", "user", None),
+                ("codex-prompt", str(self.home / "proj-c"), "", None,
+                 "  First\tuser\nmessage  ", 1000, 3000000, None, 0, "gpt-5.4", "vscode", None, ""),
+                ("codex-untitled", str(self.home / "proj-d"), "  ", None,
+                 "\n", 2000000, 0, 0, 0, "gpt-5.4", "cli", "user", None),
+                ("codex-archived", str(self.home), "EXCLUDED_ARCHIVED", None,
+                 "msg", 1000, 2000, 9000000, 1, "gpt-5.4", "cli", "user", None),
+                ("codex-subagent", str(self.home), "EXCLUDED_SUBAGENT", None,
+                 "msg", 1000, 2000, 9000000, 0, "gpt-5.4", "vscode", "subagent", None),
+                ("codex-role", str(self.home), "EXCLUDED_ROLE", None,
+                 "msg", 1000, 2000, 9000000, 0, "gpt-5.4", "cli", None, "explorer"),
+                ("codex-exec", str(self.home), "EXCLUDED_EXEC", None,
+                 "msg", 1000, 2000, 9000000, 0, "gpt-5.4", "exec", "user", None),
+                ("codex-mcp", str(self.home), "EXCLUDED_MCP", None,
+                 "msg", 1000, 2000, 9000000, 0, "gpt-5.4", "mcp", "user", None),
+                ("codex-subsrc", str(self.home), "EXCLUDED_SUBSRC", None,
+                 "msg", 1000, 2000, 9000000, 0, "gpt-5.4", '{"subagent":"review"}', None, None),
+            ]
+        db.executemany(
+            "insert into threads values (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows
+        )
+        db.commit()  # Keep connection open when wal=True so rows stay in the WAL.
+        if wal:
+            self.assertTrue(Path(str(path) + "-wal").exists())
+        return path
+
+    def test_codex_discovery_ordering_and_exclusions(self):
+        self.codex(self.home / ".codex")
+        output = self.run_picker("--list")
+        expected = [
+            "Codex named",
+            "Codex titled",
+            "First user message",
+            "(untitled Codex session) codex-untitled",
+        ]
+        positions = []
+        for text in expected:
+            self.assertIn(text, output)
+            positions.append(output.index(text))
+        self.assertEqual(positions, sorted(positions), "Codex rows should sort by last activity")
+        for forbidden in ("Ignored title", "Ignored prompt", "EXCLUDED_ARCHIVED",
+                          "EXCLUDED_SUBAGENT", "EXCLUDED_ROLE", "EXCLUDED_EXEC",
+                          "EXCLUDED_MCP", "EXCLUDED_SUBSRC"):
+            self.assertNotIn(forbidden, output)
+
+    def test_codex_title_cap(self):
+        self.env["COLUMNS"] = "400"
+        long_prompt = "z" * 210
+        self.codex(self.home / ".codex", rows=[
+            ("codex-long", str(self.home), "", None, long_prompt,
+             1000, 2000, 3000000, 0, "gpt-5.4", "cli", "user", None),
+        ])
+        output = self.run_picker("--list")
+        self.assertIn("z" * 200, output)
+        self.assertNotIn("z" * 201, output)
+
+    def test_codex_home_pattern_and_version_selection(self):
+        custom = self.home / "custom-codex"
+        self.env["CODEX_HOME"] = str(custom)
+        # Non-_5 filename works, and numeric version 10 beats version 5.
+        self.codex(custom, filename="state_5.sqlite", rows=[
+            ("old-id", str(self.home), "Old schema row", None, "msg",
+             1000, 2000, 3000000, 0, "gpt-5.4", "cli", "user", None),
+        ])
+        self.codex(custom, filename="state_10.sqlite", rows=[
+            ("new-id", str(self.home), "Newer schema row", None, "msg",
+             1000, 2000, 3000000, 0, "gpt-5.4", "cli", "user", None),
+        ])
+        output = self.run_picker("--list")
+        self.assertIn("Newer schema row", output)
+        self.assertNotIn("Old schema row", output)
+        # Missing CODEX_HOME skips Codex quietly.
+        self.env["CODEX_HOME"] = str(self.home / "missing-codex")
+        self.assertIn("No sessions found", self.run_picker("--list"))
+
+    def test_codex_unreadable_db_skipped_quietly(self):
+        self.hermes(self.home / ".hermes")
+        codex_dir = self.home / ".codex"
+        codex_dir.mkdir(parents=True)
+        bad_db = codex_dir / "state_5.sqlite"
+        bad_db.write_text("not a sqlite database")
+        res = subprocess.run([BASH, str(SCRIPT), "--list"], env=self.env,
+                             text=True, capture_output=True, check=True)
+        self.assertEqual(res.stderr, "")
+        self.assertIn("Hermes fixture", res.stdout)
+        bad_db.chmod(0o000)
+        self.addCleanup(lambda: bad_db.chmod(0o644) if bad_db.exists() else None)
+        res = subprocess.run([BASH, str(SCRIPT), "--list"], env=self.env,
+                             text=True, capture_output=True, check=True)
+        self.assertEqual(res.stderr, "")
+        self.assertIn("Hermes fixture", res.stdout)
+
+    def test_codex_incompatible_schema_skipped(self):
+        codex_dir = self.home / ".codex"
+        codex_dir.mkdir(parents=True)
+        with sqlite3.connect(codex_dir / "state_5.sqlite") as db:
+            # Missing required filtering columns (source, archived) must not fail open.
+            db.execute("create table threads (id text primary key, title text, cwd text)")
+            db.execute("insert into threads values ('unclassified', 'LEAKED_ROW', ?)",
+                       (str(self.home),))
+        db.close()
+        self.assertIn("No sessions found", self.run_picker("--list"))
+
+    def test_codex_resume_command_and_cwd(self):
+        target = self.home / "codex workspace"
+        target.mkdir()
+        sid = "019c0000-0000-7000-8000-000000000001"
+        self.codex(self.home / ".codex", rows=[
+            (sid, str(target), "Codex resume fixture",
+             None, "msg", 1000, 2000, 3000000, 0, "gpt-5.4", "cli", "user", None),
+            ("019c0000-0000-7000-8000-000000000002", "", "Codex empty cwd",
+             None, "msg", 1000, 2000, 2000000, 0, "gpt-5.4", "cli", "user", None),
+        ])
+        output = self.run_picker("--select", "1", "Codex resume fixture")
+        self.assertIn(f"codex resume {sid}", output)
+        stub = self.home / "bin/codex"
+        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$PWD" "$@"\n')
+        stub.chmod(0o755)
+        command = output.splitlines()[-1].strip()
+        result = subprocess.run([BASH, "-c", command], env=self.env,
+                                capture_output=True, text=True, check=True)
+        self.assertEqual(
+            result.stdout,
+            f"{target}\nresume\n{sid}\n",
+        )
+        self.assertEqual(self.resume_cwd("Codex empty cwd"), str(self.home))
+
+        # Verify herdr split + agent start arguments via a recording herdr stub.
+        log_file = self.home / "herdr-calls.jsonl"
+        herdr_stub = self.home / "bin/herdr"
+        herdr_stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            f"with open({str(log_file)!r}, 'a') as f:\n"
+            "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if sys.argv[1:3] == ['pane', 'split']:\n"
+            "    print(json.dumps({'result': {'pane': {'pane_id': 'pane-new'}}}))\n"
+            "else:\n"
+            "    print(json.dumps({'result': {}}))\n"
+        )
+        herdr_stub.chmod(0o755)
+        self.env["HERDR_PANE_ID"] = "pane-origin"
+        self.run_picker("--select", "1", "Codex resume fixture")
+        deadline = time.monotonic() + 5.0
+        calls = []
+        while time.monotonic() < deadline:
+            if log_file.exists():
+                calls = [json.loads(line) for line in log_file.read_text().splitlines() if line]
+                if len(calls) >= 2:
+                    break
+            time.sleep(0.1)
+        self.assertEqual(len(calls), 2, f"expected split + start calls, got {calls}")
+        self.assertEqual(
+            calls[0],
+            ["pane", "split", "--pane", "pane-origin", "--direction", "right",
+             "--ratio", "0.5", "--cwd", str(target)],
+        )
+        self.assertEqual(calls[1][:2], ["agent", "start"])
+        self.assertEqual(
+            calls[1][3:],
+            ["--kind", "codex", "--pane", "pane-new", "--", "resume", sid],
+        )
 
 
 if __name__ == "__main__":

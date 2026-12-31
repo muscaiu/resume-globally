@@ -1,6 +1,6 @@
 # resume-globally
 
-A [herdr](https://herdr.dev) plugin that lists and resumes recent sessions across Claude Code, Cursor, OpenCode, Pi, and Hermes — reading each harness's existing on-disk session data directly, with no hooks, logging, or plugins required on their end.
+A [herdr](https://herdr.dev) plugin that lists and resumes recent sessions across Claude Code, Cursor, OpenCode, Pi, Hermes, and Codex — reading each harness's existing on-disk session data directly, with no hooks, logging, or plugins required on their end.
 
 ![Preview](docs/preview.png)
 
@@ -29,7 +29,7 @@ Then `herdr server reload-config`.
 
 - bash >= 4 (macOS ships 3.2 by default — `brew install bash`)
 - `jq`, `sqlite3` (both usually already present or a `brew install` away)
-- A herdr version whose `agent start --help` lists `pi` and `hermes` (verified with 0.8.0)
+- A herdr version whose `agent start --help` lists `pi`, `hermes`, and `codex` (verified with 0.9.5)
 - The selected harness's CLI installed and available on the pane's `PATH`
 
 ## Usage
@@ -44,7 +44,7 @@ resume-globally --select N     # resume entry N non-interactively
 
 ## Session sources
 
-All five sources are discovered in parallel; the picker keeps a 2,000-session
+All six sources are discovered in parallel; the picker keeps a 2,000-session
 pool and shows 44 rows by default in `--list` (pass a filter to show more).
 
 - **Pi:** recursively scans `~/.pi/agent/sessions/**/*.jsonl`. Honors
@@ -62,14 +62,24 @@ pool and shows 44 rows by default in `--list` (pass a filter to show more).
   (including subagents/gateways), and keeps untitled sessions with an ID fallback.
   Sorts by last activity, falling back to start time. Resumes with
   `hermes --resume <session-id>`.
+- **Codex:** finds the latest `state_*.sqlite` database in `~/.codex`, or
+  `$CODEX_HOME`, using a read-only SQLite connection that sees committed WAL
+  updates. Includes interactive `cli` and `vscode` user sessions, excludes
+  archived, subagent, and non-interactive (`exec`, `mcp`, etc.) sessions, and
+  chooses the title from user-assigned `name`, then `title`, then
+  `first_user_message`, falling back to the session ID. Titles have whitespace
+  normalized and are capped at 200 characters. Sorts by last activity
+  (`recency_at_ms`, falling back to `updated_at_ms` and `created_at_ms`).
+  Resumes with `codex resume <session-id>` in the recorded working folder.
 
 Pi's project-specific `sessionDir` settings and per-invocation `--session-dir`
 overrides are not discovered automatically; export `PI_CODING_AGENT_SESSION_DIR`
-to scan a custom location. For non-default Hermes profiles, export `HERMES_HOME`;
-this plugin does not resolve sticky profile selection. Environment overrides must
-also be available in the target pane. Missing or unreadable stores are skipped.
-The installed herdr supports both kinds directly; older unsupported versions
-must be upgraded. No shell-command fallback or agent hooks are needed.
+to scan a custom location. For non-default Hermes or Codex locations, export
+`HERMES_HOME` or `CODEX_HOME`; this plugin does not resolve sticky Hermes
+profile selection. Environment overrides must also be available in the target
+pane. Missing or unreadable stores are skipped. The installed herdr supports
+these kinds directly; older unsupported versions must be upgraded. No
+shell-command fallback or agent hooks are needed.
 
 ## Tests
 
