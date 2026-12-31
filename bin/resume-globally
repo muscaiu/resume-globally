@@ -81,11 +81,16 @@ fi
 # concurrent appends to one file, then they're concatenated once all are done.
 
 # --- Claude Code: ~/.claude/projects/<cwd-with-dashes>/<session_id>.jsonl ---
-# Claude Code stores its own AI-generated session title as a "type":"ai-title"
-# entry (re-emitted as the conversation evolves — same text shown in the
-# pane's tab title), so prefer the latest one of those over guessing from the
-# raw first prompt; only fall back to the first ~30 lines' first real user
-# message if a session is too new to have one yet.
+# Titles, best first: the latest "type":"custom-title" entry (the name given
+# with /rename or by a tool such as T3, re-emitted on every rename), then the
+# latest "type":"ai-title" entry (Claude's own generated title), then the first
+# real user message in the first ~30 lines for a session that has neither.
+#
+# A renamed project folder can leave a symlink to its old name in
+# ~/.claude/projects, so the same transcript is found under two directories.
+# Each session ID is listed once: from a real directory if one of the copies is
+# in one (that is the directory `claude --resume` looks the session up in for
+# its current folder), else the most recently modified copy.
 #
 # Every session's row is cached (~/.resume-globally-cache.json), keyed by
 # session_id and the source file's mtime: a file whose mtime hasn't changed
@@ -94,8 +99,8 @@ fi
 # This is what makes it safe to scan the full history every run (below)
 # instead of just the most recent handful — an unbounded scan would
 # otherwise mean parsing every transcript, every time, which does not scale.
-# Entries carry a version: those written before v2 hold a guessed cwd, so only
-# that field is re-read for them once, without re-parsing the rest.
+# Entries carry a version: those written by an older version (a guessed cwd
+# before v2, no custom titles before v3) are parsed again in full once.
 
 claude_cwd() { # $1=transcript $2=encoded project directory name
   # The directory name is the launch cwd with every non-alphanumeric replaced by
@@ -116,9 +121,25 @@ claude_cwd() { # $1=transcript $2=encoded project directory name
   printf '%s' "$cwd"
 }
 
+claude_files() { # newest first, one transcript per session ID
+  local f sid dir
+  local -A pick=() real=()
+  local -a order=()
+  while IFS= read -r f; do
+    sid="${f##*/}"; sid="${sid%.jsonl}"; dir="${f%/*}"
+    if [ -z "${pick[$sid]+set}" ]; then
+      order+=("$sid"); pick["$sid"]="$f"
+      [ -L "$dir" ] || real["$sid"]=1
+    elif [ -z "${real[$sid]:-}" ] && [ ! -L "$dir" ]; then
+      pick["$sid"]="$f"; real["$sid"]=1
+    fi
+  done < <(ls -t "$HOME"/.claude/projects/*/*.jsonl 2>/dev/null)
+  for sid in "${order[@]}"; do printf '%s\n' "${pick[$sid]}"; done
+}
+
 (
   cache_file="$HOME/.resume-globally-cache.json"
-  cache_version=2
+  cache_version=3
   declare -A cache_mtime=() cache_row=() cache_ver=()
   if [ -f "$cache_file" ]; then
     # Not @tsv: it would double the backslashes inside the row JSON (tojson
@@ -145,17 +166,14 @@ claude_cwd() { # $1=transcript $2=encoded project directory name
     fi
 
     cwd="$(claude_cwd "$f" "$(basename "$(dirname "$f")")")"
-    if [ -n "$cached" ]; then
-      row_json="$(jq -c --arg cwd "$cwd" '.cwd = $cwd' <<<"$cached" 2>/dev/null)"
-      if [ -n "$row_json" ]; then
-        printf '%s\n' "$row_json" >>"$tmp_claude"
-        updates["$session_id"]="${mtime}"$'\x1f'"${row_json}"
-        continue
-      fi
-    fi
     ts="$mtime"
 
-    title="$(grep -F '"type":"ai-title"' "$f" 2>/dev/null | tail -1 | jq -r '.aiTitle // empty' 2>/dev/null)"
+    title="$(grep -aF -e '"type":"custom-title"' -e '"type":"ai-title"' "$f" 2>/dev/null | jq -Rnr '
+        [inputs | fromjson? | objects] as $e
+        | def latest($type; $key): [$e[] | select(.type == $type) | .[$key] | strings
+                                    | select(test("\\S"))] | last;
+          latest("custom-title"; "customTitle") // latest("ai-title"; "aiTitle") // empty
+      ' 2>/dev/null)"
     if [ -z "$title" ]; then
       title="$(head -n 30 "$f" | jq -s -r '
           # Slash commands (e.g. /orchestrator) expand into the transcript wrapped in
@@ -197,7 +215,7 @@ claude_cwd() { # $1=transcript $2=encoded project directory name
     [ -n "$row_json" ] || continue
     printf '%s\n' "$row_json" >>"$tmp_claude"
     updates["$session_id"]="${mtime}"$'\x1f'"${row_json}"
-  done < <(ls -t "$HOME"/.claude/projects/*/*.jsonl 2>/dev/null | head -n 2000)
+  done < <(claude_files | head -n 2000)
 
   if [ "${#updates[@]}" -gt 0 ]; then
     tmp_cache_new="$(mktemp "${TMPDIR:-/tmp}/resume-globally-cachenew.XXXXXX")"

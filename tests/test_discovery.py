@@ -128,13 +128,14 @@ class DiscoveryTests(unittest.TestCase):
                                ("Cursor fixture", "cursor --resume cursor-id --trust")):
             self.assertIn(command, self.run_picker("--select", "1", title))
 
-    def claude(self, launch_cwd, sid, title, cwds):
+    def claude(self, launch_cwd, sid, title, cwds, entries=None):
         """Write a transcript under the directory Claude Code derives from launch_cwd."""
         path = (self.home / ".claude/projects" / re.sub(r"[^a-zA-Z0-9]", "-", launch_cwd)
                 / f"{sid}.jsonl")
         path.parent.mkdir(parents=True, exist_ok=True)
-        entries = [{"type": "ai-title", "aiTitle": title}]
-        entries += [{"type": "attachment", "cwd": cwd} for cwd in cwds]
+        if entries is None:
+            entries = [{"type": "ai-title", "aiTitle": title}]
+        entries = entries + [{"type": "attachment", "cwd": cwd} for cwd in cwds]
         # Compact like real transcripts, with a truncated final write.
         path.write_text("\n".join(json.dumps(e, separators=(",", ":")) for e in entries)
                         + '\n{"cwd":"/incomplete')
@@ -168,19 +169,79 @@ class DiscoveryTests(unittest.TestCase):
         path = self.claude(cwd, "claude-cached", 'Say "hi" \\ there', [cwd])
         self.assertIn('Say "hi"', self.run_picker("--list"))
         self.assertIn('Say "hi"', self.run_picker("--list"))  # From the cache.
-        # Entries from 0.4.0 have no version and a guessed cwd: only that is refreshed.
+        # Entries from older versions (0.4.0 had no version and a guessed cwd, 0.4.1
+        # no custom titles) are parsed again in full.
         cache = self.home / ".resume-globally-cache.json"
+        for version in (None, 2):
+            with self.subTest(version=version):
+                data = json.loads(cache.read_text())
+                entry = data["claude-cached"]
+                self.assertEqual(entry["row"]["cwd"], cwd)
+                if version is None:
+                    del entry["v"]
+                else:
+                    entry["v"] = version
+                entry["row"].update(cwd="/synthetic/my/app", title="Old cached title")
+                cache.write_text(json.dumps(data))
+                self.assertNotIn("Old cached title", self.run_picker("--list"))
+                row = json.loads(cache.read_text())["claude-cached"]["row"]
+                self.assertEqual((row["cwd"], row["title"]), (cwd, 'Say "hi" \\ there'))
+        # A current entry is reused while the transcript is unchanged...
         data = json.loads(cache.read_text())
-        entry = data["claude-cached"]
-        self.assertEqual(entry["row"]["cwd"], cwd)
-        del entry["v"]
-        entry["row"].update(cwd="/synthetic/my/app", title="Old cached title")
+        data["claude-cached"]["row"]["title"] = "Old cached title"
         cache.write_text(json.dumps(data))
-        self.assertEqual(self.resume_cwd("Old cached title"), cwd)
-        self.assertEqual(json.loads(cache.read_text())["claude-cached"]["row"]["cwd"], cwd)
-        # A changed transcript is still parsed again in full.
+        self.assertIn("Old cached title", self.run_picker("--list"))
+        # ...and a changed transcript is parsed again in full.
         os.utime(path, (1, 1))
         self.assertNotIn("Old cached title", self.run_picker("--list"))
+
+    def test_claude_titles(self):
+        def custom(name):
+            return {"type": "custom-title", "customTitle": name, "sessionId": "x"}
+
+        def ai(name):
+            return {"type": "ai-title", "aiTitle": name, "sessionId": "x"}
+
+        prompt = {"type": "user", "message": {"role": "user", "content": "Prompt fallback title"}}
+        cases = [
+            ("custom beats ai", [prompt, ai("Generated loses"), custom("Custom wins"),
+                                 ai("Later generated loses")], "Custom wins"),
+            ("ai beats prompt", [prompt, ai("Generated wins")], "Generated wins"),
+            ("latest rename", [prompt, custom("First name"), ai("Generated"),
+                               custom("Second name"), custom("Final name"),
+                               custom("   ")], "Final name"),
+        ]
+        for i, (_, entries, _) in enumerate(cases):
+            self.claude(f"/synthetic/titles-{i}", f"claude-title-{i}", None, [], entries)
+        for _ in range(2):  # Second pass reads the rows back from the cache.
+            output = self.run_picker("--list")
+            for name, _, expected in cases:
+                with self.subTest(name=name):
+                    self.assertIn(expected, output)
+            for loser in ("loses", "First name", "Second name", "Prompt fallback"):
+                self.assertNotIn(loser, output)
+            cache = json.loads((self.home / ".resume-globally-cache.json").read_text())
+            self.assertEqual([cache[f"claude-title-{i}"]["row"]["title"] for i in range(len(cases))],
+                             [expected for _, _, expected in cases])
+
+    def test_claude_duplicate_session_ids(self):
+        projects = self.home / ".claude/projects"
+        # A project renamed from aaa-old to new, leaving a symlink at the old name.
+        # The link's name sorts first, so it is the copy found first.
+        self.claude("/synthetic/new", "claude-moved", "Moved project",
+                    ["/synthetic/aaa-old", "/synthetic/new"])
+        (projects / "-synthetic-aaa-old").symlink_to("-synthetic-new")
+        # Two real copies: the most recently modified one is kept.
+        older = self.claude("/synthetic/one", "claude-copied", "Older copy", ["/synthetic/one"])
+        self.claude("/synthetic/two", "claude-copied", "Newer copy", ["/synthetic/two"])
+        os.utime(older, (1, 1))
+        for _ in range(2):  # Second pass reads the rows back from the cache.
+            output = self.run_picker("--list")
+            self.assertEqual(output.count("Moved project"), 1)
+            self.assertEqual(output.count("Newer copy"), 1)
+            self.assertNotIn("Older copy", output)
+            self.assertEqual(self.resume_cwd("Moved project"), "/synthetic/new")
+            self.assertEqual(self.resume_cwd("Newer copy"), "/synthetic/two")
 
     def opencode(self, **tables):
         path = self.home / ".local/share/opencode/opencode.db"

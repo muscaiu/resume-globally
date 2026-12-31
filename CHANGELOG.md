@@ -4,6 +4,21 @@ All notable changes to this plugin are documented here. Versioning follows
 [SemVer](https://semver.org): MAJOR.MINOR.PATCH — MINOR for new capabilities,
 PATCH for fixes to existing behavior.
 
+## 0.4.2
+
+### Fixed
+- **Claude Code sessions ignored the titles users gave them.** Only Claude's own
+  generated `ai-title` entries were read, so a session named with `/rename` or
+  by a tool such as T3 (a `custom-title` entry, far more common) fell back to
+  its first prompt. Titles now come from the latest `custom-title`, then the
+  latest `ai-title`, then the first prompt. Rows cached by earlier versions are
+  read again once, so the first run after upgrading takes longer.
+- **Sessions were listed twice after a project folder was renamed.** A symlink
+  left at the old name in `~/.claude/projects` made every transcript appear
+  under both directories. Each session ID is now listed once, from the real
+  directory when one copy is in one, else from the most recently modified
+  copy.
+
 ## 0.4.1
 
 ### Fixed
