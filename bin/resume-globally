@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# List and resume recent sessions across Claude Code, Cursor, OpenCode, Pi, and Hermes,
+# List and resume recent sessions across Claude Code, Cursor, OpenCode, Pi, Hermes, and Codex,
 # reading each harness's own on-disk session data directly (no hooks/plugins).
 set -uo pipefail
 
@@ -69,14 +69,15 @@ tmp_opencode="$(mktemp "${TMPDIR:-/tmp}/resume-globally-opencode.XXXXXX")"
 tmp_cursor="$(mktemp "${TMPDIR:-/tmp}/resume-globally-cursor.XXXXXX")"
 tmp_pi="$(mktemp "${TMPDIR:-/tmp}/resume-globally-pi.XXXXXX")"
 tmp_hermes="$(mktemp "${TMPDIR:-/tmp}/resume-globally-hermes.XXXXXX")"
-cleanup_temp() { rm -f "$tmp" "$tmp.resolved" "$tmp_claude" "$tmp_opencode" "$tmp_cursor" "$tmp_pi" "$tmp_hermes"; }
+tmp_codex="$(mktemp "${TMPDIR:-/tmp}/resume-globally-codex.XXXXXX")"
+cleanup_temp() { rm -f "$tmp" "$tmp.resolved" "$tmp_claude" "$tmp_opencode" "$tmp_cursor" "$tmp_pi" "$tmp_hermes" "$tmp_codex"; }
 trap cleanup_temp EXIT
 
 if [ "$mode" != "select" ]; then
   printf 'Loading sessions...'
 fi
 
-# The five sources below are independent, so gather them in parallel — each
+# The six sources below are independent, so gather them in parallel — each
 # writes to its own temp file to avoid interleaved/corrupted lines from
 # concurrent appends to one file, then they're concatenated once all are done.
 
@@ -361,8 +362,82 @@ pid_pi=$!
 ) &
 pid_hermes=$!
 
-wait "$pid_claude" "$pid_opencode" "$pid_cursor" "$pid_pi" "$pid_hermes" 2>/dev/null
-cat "$tmp_claude" "$tmp_opencode" "$tmp_cursor" "$tmp_pi" "$tmp_hermes" >"$tmp"
+# --- Codex: $CODEX_HOME/state_*.sqlite (read-only so committed WAL data is visible) ---
+(
+  codex_home="${CODEX_HOME:-$HOME/.codex}"
+  codex_db=""
+  codex_ver=-1
+  codex_mtime=-1
+  for cand in "$codex_home"/state_*.sqlite; do
+    [ -f "$cand" ] && [ -r "$cand" ] || continue
+    base="$(basename "$cand")"
+    ver=-1
+    if [[ "$base" =~ ^state_([0-9]{1,18})\.sqlite$ ]]; then
+      ver=$((10#${BASH_REMATCH[1]}))
+    fi
+    mt="$(file_mtime "$cand")"
+    if [ -z "$codex_db" ] || [ "$ver" -gt "$codex_ver" ] || { [ "$ver" -eq "$codex_ver" ] && [ "$mt" -gt "$codex_mtime" ]; }; then
+      codex_db="$cand"
+      codex_ver="$ver"
+      codex_mtime="$mt"
+    fi
+  done
+  if [ -n "$codex_db" ]; then
+    cols=" $(sqlite3 -readonly "$codex_db" "select name from pragma_table_info('threads');" 2>/dev/null | tr '\n' ' ')"
+    if [[ "$cols" == *" id "* && "$cols" == *" archived "* && "$cols" == *" source "* ]]; then
+      name_expr="null"; [[ "$cols" == *" name "* ]] && name_expr="substr(name, 1, 1000)"
+      title_expr="null"; [[ "$cols" == *" title "* ]] && title_expr="substr(title, 1, 1000)"
+      fum_expr="null"; [[ "$cols" == *" first_user_message "* ]] && fum_expr="substr(first_user_message, 1, 4096)"
+      cwd_expr="null"; [[ "$cols" == *" cwd "* ]] && cwd_expr="cwd"
+      model_expr="null"; [[ "$cols" == *" model "* ]] && model_expr="model"
+      ts_parts=()
+      [[ "$cols" == *" recency_at_ms "* ]] && ts_parts+=("nullif(recency_at_ms, 0)")
+      [[ "$cols" == *" updated_at_ms "* ]] && ts_parts+=("nullif(updated_at_ms, 0)")
+      [[ "$cols" == *" created_at_ms "* ]] && ts_parts+=("nullif(created_at_ms, 0)")
+      [[ "$cols" == *" recency_at "* ]] && ts_parts+=("nullif(recency_at, 0) * 1000")
+      [[ "$cols" == *" updated_at "* ]] && ts_parts+=("nullif(updated_at, 0) * 1000")
+      [[ "$cols" == *" created_at "* ]] && ts_parts+=("nullif(created_at, 0) * 1000")
+      ts_parts+=("0")
+      ts_expr="coalesce($(IFS=,; printf '%s' "${ts_parts[*]}"))"
+      where="coalesce(trim(id), '') != '' and coalesce(archived, 0) = 0 and source in ('cli', 'vscode')"
+      [[ "$cols" == *" thread_source "* ]] && where+=" and coalesce(nullif(trim(thread_source), ''), 'user') = 'user'"
+      [[ "$cols" == *" agent_role "* ]] && where+=" and coalesce(trim(agent_role), '') = ''"
+      sqlite3 -readonly -json "$codex_db" "
+        select id, $cwd_expr as cwd, $name_expr as name, $title_expr as title,
+               $fum_expr as first_user_message, $model_expr as model, $ts_expr as ts_ms
+        from threads
+        where $where
+        order by ts_ms desc limit 2000;
+      " 2>/dev/null | jq -c '
+        def clean:
+          if type == "string" then
+            gsub("[\u0000-\u001f\u007f]"; " ") | gsub("\\s+"; " ") | gsub("^ +| +$"; "")
+          else "" end;
+        .[]
+        | ((.name | clean) as $n
+           | (.title | clean) as $t
+           | (.first_user_message | clean) as $u
+           | {
+               ts: ((.ts_ms // 0) / 1000 | floor),
+               harness: "codex",
+               cwd: (if (.cwd // "") == "" then null else .cwd end),
+               session_id: .id,
+               model: (if (.model // "") == "" then null else .model end),
+               orch: false,
+               title: ((if ($n | length) > 0 then $n
+                        elif ($t | length) > 0 then $t
+                        elif ($u | length) > 0 then $u
+                        else "(untitled Codex session) " + (.id | tostring)
+                        end) | .[0:200])
+             })
+      ' >>"$tmp_codex" 2>/dev/null
+    fi
+  fi
+) &
+pid_codex=$!
+
+wait "$pid_claude" "$pid_opencode" "$pid_cursor" "$pid_pi" "$pid_hermes" "$pid_codex" 2>/dev/null
+cat "$tmp_claude" "$tmp_opencode" "$tmp_cursor" "$tmp_pi" "$tmp_hermes" "$tmp_codex" >"$tmp"
 
 # Cursor's chat-storage folders are named md5(absolute workspace path) — that can't
 # be reversed on its own, but Claude/OpenCode already give us real cwds, so build a
@@ -409,6 +484,7 @@ C_CURSOR=$'\033[38;5;75m'
 C_OPENCODE=$'\033[38;5;114m'
 C_PI=$'\033[38;5;183m'
 C_HERMES=$'\033[38;5;220m'
+C_CODEX=$'\033[38;5;80m'
 C_DATE=$'\033[38;5;245m'
 C_MODEL=$'\033[38;5;250m'
 C_CWD=$'\033[38;5;244m'
@@ -506,6 +582,7 @@ while IFS=$'\t' read -r ts harness cwd id model title orch session_file; do
     opencode) hc="$C_OPENCODE" ;;
     pi)       hc="$C_PI" ;;
     hermes)   hc="$C_HERMES" ;;
+    codex)    hc="$C_CODEX" ;;
     *)        hc="$C_RESET" ;;
   esac
 
@@ -765,6 +842,7 @@ case "$harness" in
   opencode) kind=opencode; resume_args=(--session "$session_id") ;;
   pi)       kind=pi;       resume_args=(--session "${session_files[$idx]}") ;;
   hermes)   kind=hermes;   resume_args=(--resume "$session_id") ;;
+  codex)    kind=codex;    resume_args=(resume "$session_id") ;;
   *) echo "Unknown harness: $harness"; pause_and_exit 1 ;;
 esac
 
